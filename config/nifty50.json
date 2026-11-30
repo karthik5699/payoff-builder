@@ -1,0 +1,52 @@
+{
+  "schema_version": "1.0",
+  "contract": {
+    "symbol": "NIFTY",
+    "display_name": "NIFTY 50",
+    "exchange": "NSE",
+    "currency": "INR",
+    "exercise_style": "european",
+    "lot_size": 65,
+    "strike_step": 50.0,
+    "tick_size": 0.05,
+    "as_of_date": "2026-11-30",
+    "notes": "Exchange contract parameters change periodically (e.g., lot size revisions). Never hardcode these in source; update this config or pass an explicit runtime override."
+  },
+  "proposed_defaults": {
+    "status": "proposed_not_user_approved",
+    "notes": "Proposed MVP defaults from the starting brief. Kept configurable and distinct from stated requirements.",
+    "draw_mode": "net_pnl",
+    "max_legs": 6,
+    "allow_short_options": true,
+    "allow_linear_leg": true,
+    "window_pct_around_spot": 0.05,
+    "liquidity_filters": {
+      "min_open_interest": 0,
+      "max_spread_pct": null,
+      "max_spread_abs": null
+    },
+    "charges": {
+      "as_of_date": "2026-11-30",
+      "brokerage_per_leg_flat": 0.0,
+      "option_buy_turnover_rate": 0.0,
+      "option_sell_turnover_rate": 0.0,
+      "linear_buy_turnover_rate": 0.0,
+      "linear_sell_turnover_rate": 0.0,
+      "gst_rate_on_brokerage": 0.0,
+      "notes": "Default 0 per user preference (keep MVP simple; no brokerage/charges applied by default). Override these fields to estimate brokerage, exchange fees, and taxes."
+    },
+    "synthetic_chain": {
+      "spot": 24500.0,
+      "risk_free_rate": 0.065,
+      "dividend_yield": 0.012,
+      "days_to_expiry": 14,
+      "base_iv": 0.14,
+      "skew_per_10pct_otm": 0.025,
+      "smile_curvature": 0.015,
+      "window_pct": 0.12,
+      "base_spread_pct": 0.008,
+      "min_spread_ticks": 1,
+      "futures_spread_ticks": 40
+    }
+  }
+}
