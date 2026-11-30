@@ -5,13 +5,23 @@ export interface ChartState {
   chain: OptionChain;
   nodes: ControlNode[];
   fit: FitResponse | null;
-  mode: "net_pnl" | "gross_payoff";
+  blocked: boolean;
+  blockReason: string | null;
 }
 
 export interface ChartCallbacks {
-  onNodesChange: (nodes: ControlNode[], isDragging: boolean) => void;
-  onAddNode: (strike: number, value: number) => void;
-  onDeleteNode: (nodeId: string) => void;
+  onNodeMove: (
+    nodeId: string,
+    attemptedStrike: number,
+    attemptedValue: number,
+    isDragging: boolean
+  ) => void;
+  onCurveShift: (
+    baseNodes: ControlNode[],
+    deltaValue: number,
+    isDragging: boolean
+  ) => void;
+  onDragEnd: () => void;
 }
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -36,8 +46,10 @@ function formatInrCompact(val: number): string {
 }
 
 function formatInrFull(val: number): string {
-  const sign = val < 0 ? "-" : val > 0 ? "+" : "";
-  return `${sign}₹${Math.round(Math.abs(val)).toLocaleString("en-IN")}`;
+  const rounded = Math.round(val);
+  if (rounded === 0) return "₹0";
+  const sign = rounded < 0 ? "-" : "+";
+  return `${sign}₹${Math.abs(rounded).toLocaleString("en-IN")}`;
 }
 
 function niceStep(range: number, targetTicks: number): number {
@@ -60,16 +72,26 @@ export class PayoffChart {
   private state: ChartState | null = null;
 
   private width = 760;
-  private height = 430;
-  private pad = { top: 34, right: 26, bottom: 52, left: 70 };
+  private height = 470;
+  private pad = { top: 32, right: 24, bottom: 54, left: 68 };
 
-  private yDomain: [number, number] = [-25_000, 25_000];
+  private yDomain: [number, number] = [-25_000, 30_000];
   private draggingNodeId: string | null = null;
   private draggingCurve = false;
   private dragStartClientY = 0;
-  private dragStartValues: Map<string, number> = new Map();
+  private dragCurveBaseNodes: ControlNode[] = [];
+  private dragPointerSvg: { x: number; y: number } | null = null;
+  private lastAttemptKey: string | null = null;
+  private lastShiftDelta: number | null = null;
   private hoverSpot: number | null = null;
+  private focusedNodeId: string | null = null;
+  private isRendering = false;
+  private svgRect: DOMRect | null = null;
   private resizeObserver: ResizeObserver;
+
+  private handleWindowPointerMove: (e: PointerEvent) => void;
+  private handleWindowPointerUp: () => void;
+  private handleInvalidateRect: () => void;
 
   constructor(container: HTMLElement, callbacks: ChartCallbacks) {
     this.container = container;
@@ -78,7 +100,7 @@ export class PayoffChart {
 
     this.svg = el("svg", {
       class: "payoff-svg",
-      role: "img",
+      role: "group",
       "aria-label": "Interactive NIFTY 50 expiry payoff chart",
     });
     this.container.appendChild(this.svg);
@@ -88,15 +110,22 @@ export class PayoffChart {
     this.tooltip.hidden = true;
     this.container.appendChild(this.tooltip);
 
+    this.handleWindowPointerMove = (e: PointerEvent) => this.onDragMove(e);
+    this.handleWindowPointerUp = () => this.endDrag();
+    this.handleInvalidateRect = () => {
+      this.svgRect = null;
+    };
+
     this.bindPointerEvents();
     this.resizeObserver = new ResizeObserver((entries) => {
       for (const entry of entries) {
         const w = Math.floor(entry.contentRect.width);
         if (w > 120) {
           this.width = w;
-          this.height = w < 520 ? 340 : 430;
-          this.pad.left = w < 520 ? 58 : 70;
-          this.pad.right = w < 520 ? 16 : 26;
+          this.height = w < 520 ? 350 : 470;
+          this.pad.left = w < 520 ? 58 : 68;
+          this.pad.right = w < 520 ? 16 : 24;
+          this.svgRect = null;
           this.render();
         }
       }
@@ -106,6 +135,11 @@ export class PayoffChart {
 
   public destroy(): void {
     this.resizeObserver.disconnect();
+    window.removeEventListener("pointermove", this.handleWindowPointerMove);
+    window.removeEventListener("pointerup", this.handleWindowPointerUp);
+    window.removeEventListener("pointercancel", this.handleWindowPointerUp);
+    window.removeEventListener("scroll", this.handleInvalidateRect);
+    window.removeEventListener("resize", this.handleInvalidateRect);
   }
 
   public resetYDomain(state: ChartState): void {
@@ -113,10 +147,10 @@ export class PayoffChart {
     if (state.fit?.fitted_values) vals.push(...state.fit.fitted_values);
     const minV = Math.min(...vals);
     const maxV = Math.max(...vals);
-    const span = Math.max(maxV - minV, 16_000);
-    const margin = Math.max(span * 0.25, 4_000);
-    const lo = Math.min(minV - margin, -8_000);
-    const hi = Math.max(maxV + margin, 8_000);
+    const span = Math.max(maxV - minV, 22_000);
+    const margin = Math.max(span * 0.42, 8_000);
+    const lo = Math.min(minV - margin, -12_000);
+    const hi = Math.max(maxV + margin, 14_000);
     const step = niceStep(hi - lo, 6);
     this.yDomain = [Math.floor(lo / step) * step, Math.ceil(hi / step) * step];
   }
@@ -125,14 +159,6 @@ export class PayoffChart {
     this.state = state;
     if (autoScaleY && !this.draggingNodeId && !this.draggingCurve) {
       this.resetYDomain(state);
-    } else if (!this.draggingNodeId && !this.draggingCurve) {
-      // Gently expand if fitted curve or nodes escape current bounds
-      const vals = [...state.nodes.map((n) => n.value), ...(state.fit?.fitted_values ?? [])];
-      const minV = Math.min(...vals, 0);
-      const maxV = Math.max(...vals, 0);
-      if (minV < this.yDomain[0] * 0.96 || maxV > this.yDomain[1] * 0.96) {
-        this.resetYDomain(state);
-      }
     }
     this.render();
   }
@@ -171,120 +197,25 @@ export class PayoffChart {
     return y1 - ((val - yMin) / Math.max(yMax - yMin, 1)) * (y1 - y0);
   }
 
-  private pxToY(py: number): number {
+  private pxToY(py: number, overshootPx = 0): number {
     const [yMin, yMax] = this.yDomain;
     const { y0, y1 } = this.plotBounds();
-    const clamped = Math.max(y0, Math.min(y1, py));
+    const clamped = Math.max(y0 - overshootPx, Math.min(y1 + overshootPx, py));
     const t = (y1 - clamped) / Math.max(y1 - y0, 1);
     return yMin + t * (yMax - yMin);
   }
 
+  private refreshSvgRect(): DOMRect {
+    this.svgRect = this.svg.getBoundingClientRect();
+    return this.svgRect;
+  }
+
   private clientToSvg(clientX: number, clientY: number): { x: number; y: number } {
-    const rect = this.svg.getBoundingClientRect();
+    const rect = this.svgRect ?? this.refreshSvgRect();
     return {
       x: clientX - rect.left,
       y: clientY - rect.top,
     };
-  }
-
-  private bindPointerEvents(): void {
-    this.svg.addEventListener("pointermove", (e: PointerEvent) => {
-      if (!this.state) return;
-      const pt = this.clientToSvg(e.clientX, e.clientY);
-
-      if (this.draggingNodeId) {
-        const sorted = [...this.state.nodes].sort((a, b) => a.strike - b.strike);
-        const idx = sorted.findIndex((n) => n.id === this.draggingNodeId);
-        if (idx < 0) return;
-
-        const targetNode = sorted[idx];
-        const step = this.state.chain.contract.strike_step;
-        const rawY = this.pxToY(pt.y);
-        // Round to ₹250 increments for crisp control (or ₹50 if holding Shift)
-        const snapY = e.shiftKey ? 50 : 250;
-        const nextY = Math.round(rawY / snapY) * snapY;
-
-        let nextStrike = targetNode.strike;
-        const isBoundary = idx === 0 || idx === sorted.length - 1;
-        if (!isBoundary && !targetNode.isSpotAnchor) {
-          const minS = sorted[idx - 1].strike + step;
-          const maxS = sorted[idx + 1].strike - step;
-          if (minS <= maxS) {
-            const rawX = snapToStrike(this.pxToX(pt.x), step);
-            nextStrike = Math.max(minS, Math.min(maxS, rawX));
-          }
-        }
-
-        const updated = sorted.map((n) =>
-          n.id === this.draggingNodeId ? { ...n, strike: nextStrike, value: nextY } : n
-        );
-        this.hoverSpot = null;
-        this.tooltip.hidden = true;
-        this.callbacks.onNodesChange(updated, true);
-        return;
-      }
-
-      if (this.draggingCurve) {
-        const { y0, y1 } = this.plotBounds();
-        const [yMin, yMax] = this.yDomain;
-        const dyPx = this.dragStartClientY - e.clientY;
-        const dyVal = (dyPx / Math.max(y1 - y0, 1)) * (yMax - yMin);
-        const snappedDy = Math.round(dyVal / 250) * 250;
-        const updated = this.state.nodes.map((n) => ({
-          ...n,
-          value: (this.dragStartValues.get(n.id) ?? n.value) + snappedDy,
-        }));
-        this.hoverSpot = null;
-        this.tooltip.hidden = true;
-        this.callbacks.onNodesChange(updated, true);
-        return;
-      }
-
-      // Hover crosshair inspection
-      const { x0, x1, y0, y1 } = this.plotBounds();
-      if (pt.x >= x0 && pt.x <= x1 && pt.y >= y0 && pt.y <= y1) {
-        this.hoverSpot = this.pxToX(pt.x);
-        this.renderHover(pt.x, pt.y);
-      } else {
-        this.clearHover();
-      }
-    });
-
-    const endDrag = () => {
-      if (!this.state) return;
-      if (this.draggingNodeId || this.draggingCurve) {
-        this.draggingNodeId = null;
-        this.draggingCurve = false;
-        this.svg.classList.remove("is-dragging");
-        this.callbacks.onNodesChange([...this.state.nodes], false);
-      }
-    };
-
-    window.addEventListener("pointerup", endDrag);
-    window.addEventListener("pointercancel", endDrag);
-    this.svg.addEventListener("pointerleave", () => {
-      if (!this.draggingNodeId && !this.draggingCurve) {
-        this.clearHover();
-      }
-    });
-
-    this.svg.addEventListener("dblclick", (e: MouseEvent) => {
-      if (!this.state) return;
-      const pt = this.clientToSvg(e.clientX, e.clientY);
-      const { x0, x1, y0, y1 } = this.plotBounds();
-      if (pt.x < x0 || pt.x > x1 || pt.y < y0 || pt.y > y1) return;
-      const step = this.state.chain.contract.strike_step;
-      const strike = snapToStrike(this.pxToX(pt.x), step);
-      const val = Math.round(this.pxToY(pt.y) / 250) * 250;
-      this.callbacks.onAddNode(strike, val);
-    });
-  }
-
-  private clearHover(): void {
-    this.hoverSpot = null;
-    this.tooltip.hidden = true;
-    const prev = this.svg.querySelector("#hover-layer");
-    if (prev) prev.innerHTML = "";
   }
 
   private samplePiecewise(xs: number[], ys: number[], s: number): number {
@@ -300,6 +231,125 @@ export class PayoffChart {
     return ys[ys.length - 1];
   }
 
+  private getCurveValueAt(strike: number, fallback: number): number {
+    if (!this.state) return fallback;
+    const fit = this.state.fit;
+    if (fit?.fitted_values && fit.spot_grid.length >= 2) {
+      return this.samplePiecewise(fit.spot_grid, fit.fitted_values, strike);
+    }
+    return fallback;
+  }
+
+  private bindPointerEvents(): void {
+    window.addEventListener("pointermove", this.handleWindowPointerMove);
+    window.addEventListener("pointerup", this.handleWindowPointerUp);
+    window.addEventListener("pointercancel", this.handleWindowPointerUp);
+    window.addEventListener("scroll", this.handleInvalidateRect, { passive: true });
+    window.addEventListener("resize", this.handleInvalidateRect, { passive: true });
+
+    this.svg.addEventListener("lostpointercapture", () => this.endDrag());
+
+    this.svg.addEventListener("pointerenter", () => {
+      this.refreshSvgRect();
+    });
+
+    this.svg.addEventListener("pointermove", (e: PointerEvent) => {
+      if (!this.state || this.draggingNodeId || this.draggingCurve) return;
+      const pt = this.clientToSvg(e.clientX, e.clientY);
+      const { x0, x1, y0, y1 } = this.plotBounds();
+      if (pt.x >= x0 && pt.x <= x1 && pt.y >= y0 && pt.y <= y1) {
+        this.hoverSpot = this.pxToX(pt.x);
+        this.renderHover(pt.x, pt.y);
+      } else {
+        this.clearHover();
+      }
+    });
+
+    this.svg.addEventListener("pointerleave", () => {
+      if (!this.draggingNodeId && !this.draggingCurve) {
+        this.clearHover();
+      }
+    });
+  }
+
+  private onDragMove(e: PointerEvent): void {
+    if (!this.state) return;
+    if (!this.draggingNodeId && !this.draggingCurve) return;
+
+    const pt = this.clientToSvg(e.clientX, e.clientY);
+    this.dragPointerSvg = pt;
+    this.hoverSpot = null;
+    this.tooltip.hidden = true;
+
+    if (this.draggingNodeId) {
+      const sorted = [...this.state.nodes].sort((a, b) => a.strike - b.strike);
+      const idx = sorted.findIndex((n) => n.id === this.draggingNodeId);
+      if (idx < 0) return;
+
+      const targetNode = sorted[idx];
+      const step = this.state.chain.contract.strike_step;
+      const rawY = this.pxToY(pt.y, 70);
+      const snapY = e.shiftKey ? 50 : 250;
+      const attemptedValue = Math.round(rawY / snapY) * snapY;
+
+      let attemptedStrike = targetNode.strike;
+      const isBoundary = idx === 0 || idx === sorted.length - 1;
+      if (!isBoundary && !targetNode.isSpotAnchor) {
+        const minS = sorted[idx - 1].strike + step;
+        const maxS = sorted[idx + 1].strike - step;
+        if (minS <= maxS) {
+          const rawX = snapToStrike(this.pxToX(pt.x), step);
+          attemptedStrike = Math.max(minS, Math.min(maxS, rawX));
+        }
+      }
+
+      const attemptKey = `${this.draggingNodeId}:${attemptedStrike}:${attemptedValue}`;
+      if (attemptKey !== this.lastAttemptKey) {
+        this.lastAttemptKey = attemptKey;
+        this.callbacks.onNodeMove(this.draggingNodeId, attemptedStrike, attemptedValue, true);
+      } else if (this.state.blocked) {
+        this.renderGhostLayer();
+      }
+      return;
+    }
+
+    if (this.draggingCurve) {
+      const { y0, y1 } = this.plotBounds();
+      const [yMin, yMax] = this.yDomain;
+      const dyPx = this.dragStartClientY - e.clientY;
+      const dyVal = (dyPx / Math.max(y1 - y0, 1)) * (yMax - yMin);
+      const snapY = e.shiftKey ? 50 : 250;
+      const snappedDy = Math.round(dyVal / snapY) * snapY;
+
+      if (snappedDy !== this.lastShiftDelta) {
+        this.lastShiftDelta = snappedDy;
+        this.callbacks.onCurveShift(this.dragCurveBaseNodes, snappedDy, true);
+      } else if (this.state.blocked) {
+        this.renderDragPillLayer();
+      }
+    }
+  }
+
+  private endDrag(): void {
+    if (!this.draggingNodeId && !this.draggingCurve) return;
+    this.draggingNodeId = null;
+    this.draggingCurve = false;
+    this.dragPointerSvg = null;
+    this.dragCurveBaseNodes = [];
+    this.lastAttemptKey = null;
+    this.lastShiftDelta = null;
+    this.svg.classList.remove("is-dragging");
+    this.callbacks.onDragEnd();
+    this.render();
+  }
+
+  private clearHover(): void {
+    this.hoverSpot = null;
+    this.tooltip.hidden = true;
+    const prev = this.svg.querySelector("#hover-layer");
+    if (prev) prev.innerHTML = "";
+  }
+
   private renderHover(px: number, py: number): void {
     if (!this.state || this.hoverSpot === null) return;
     const layer = this.svg.querySelector("#hover-layer");
@@ -309,18 +359,15 @@ export class PayoffChart {
     const { y0, y1 } = this.plotBounds();
     const s = this.hoverSpot;
     const sorted = [...this.state.nodes].sort((a, b) => a.strike - b.strike);
-    const targetVal = this.samplePiecewise(
+    const fallbackVal = this.samplePiecewise(
       sorted.map((n) => n.strike),
       sorted.map((n) => n.value),
       s
     );
-    const fit = this.state.fit;
-    const hasFit = Boolean(fit?.fitted_values && fit.spot_grid.length > 0);
-    const fitVal = hasFit
-      ? this.samplePiecewise(fit!.spot_grid, fit!.fitted_values!, s)
-      : null;
-
+    const curveVal = this.getCurveValueAt(s, fallbackVal);
     const xPx = this.xToPx(s);
+    const yPx = Math.max(y0, Math.min(y1, this.yToPx(curveVal)));
+
     layer.appendChild(
       el("line", {
         x1: xPx,
@@ -335,66 +382,168 @@ export class PayoffChart {
     layer.appendChild(
       el("circle", {
         cx: xPx,
-        cy: this.yToPx(targetVal),
-        r: 4,
-        fill: "#1D4ED8",
+        cy: yPx,
+        r: 4.5,
+        fill: curveVal >= 0 ? "#047857" : "#BE123C",
         stroke: "#FFFFFF",
-        "stroke-width": 1.5,
+        "stroke-width": 1.75,
       })
     );
-    if (fitVal !== null) {
-      layer.appendChild(
-        el("circle", {
-          cx: xPx,
-          cy: this.yToPx(fitVal),
-          r: 4.5,
-          fill: fitVal >= 0 ? "#047857" : "#BE123C",
-          stroke: "#FFFFFF",
-          "stroke-width": 1.5,
-        })
-      );
-    }
 
     const pct = ((s - this.state.chain.spot) / this.state.chain.spot) * 100;
-    const pctStr = `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%`;
-    const gap = fitVal !== null ? fitVal - targetVal : null;
+    const pctStr = Math.abs(pct) < 0.05 ? "0.0%" : `${pct > 0 ? "+" : ""}${pct.toFixed(1)}%`;
 
     this.tooltip.innerHTML = `
       <div class="tt-head">NIFTY ${Math.round(s).toLocaleString("en-IN")} <span>(${pctStr})</span></div>
-      <div class="tt-row"><span class="tt-label"><span class="tt-dot target"></span>Target</span><strong>${formatInrFull(targetVal)}</strong></div>
-      ${
-        fitVal !== null
-          ? `<div class="tt-row"><span class="tt-label"><span class="tt-dot ${
-              fitVal >= 0 ? "profit" : "loss"
-            }"></span>Achievable</span><strong class="${
-              fitVal >= 0 ? "is-profit" : "is-loss"
-            }">${formatInrFull(fitVal)}</strong></div>
-            <div class="tt-row tt-gap"><span>Gap</span><strong>${formatInrFull(gap!)}</strong></div>`
-          : ""
-      }
+      <div class="tt-row">
+        <span>Expiry P&amp;L</span>
+        <strong class="${curveVal >= 0 ? "is-profit" : "is-loss"}">${formatInrFull(curveVal)}</strong>
+      </div>
     `;
     this.tooltip.hidden = false;
-    const flipLeft = px > this.width * 0.64;
-    const left = flipLeft ? Math.max(10, px - 188) : Math.min(this.width - 185, px + 14);
-    const top = Math.max(12, Math.min(this.height - 110, py - 24));
+    const flipLeft = px > this.width * 0.65;
+    const left = flipLeft ? Math.max(8, px - 190) : Math.min(this.width - 188, px + 14);
+    const top = Math.max(10, Math.min(this.height - 84, py - 24));
     this.tooltip.style.transform = `translate(${Math.round(left)}px, ${Math.round(top)}px)`;
+  }
+
+  private renderGhostLayer(): void {
+    const layer = this.svg.querySelector("#ghost-layer");
+    if (!layer) return;
+    layer.innerHTML = "";
+    if (!this.state || !this.draggingNodeId || !this.state.blocked || !this.dragPointerSvg) return;
+
+    const node = this.state.nodes.find((n) => n.id === this.draggingNodeId);
+    if (!node) return;
+    const { x0, x1, y0, y1 } = this.plotBounds();
+    const curveVal = this.getCurveValueAt(node.strike, node.value);
+    const cx = this.xToPx(node.strike);
+    const cy = Math.max(y0, Math.min(y1, this.yToPx(curveVal)));
+
+    const gx = Math.max(x0 + 8, Math.min(x1 - 8, this.dragPointerSvg.x));
+    const gy = Math.max(y0 + 8, Math.min(y1 - 8, this.dragPointerSvg.y));
+    const dist = Math.hypot(gx - cx, gy - cy);
+    if (dist < 10) return;
+
+    layer.appendChild(
+      el("line", {
+        x1: cx,
+        y1: cy,
+        x2: gx,
+        y2: gy,
+        stroke: "#BE123C",
+        "stroke-width": 1.5,
+        "stroke-dasharray": "3 3",
+        opacity: 0.5,
+      })
+    );
+    layer.appendChild(
+      el("circle", {
+        cx: gx,
+        cy: gy,
+        r: 5.5,
+        fill: "#BE123C",
+        "fill-opacity": 0.1,
+        stroke: "#BE123C",
+        "stroke-width": 1.25,
+        opacity: 0.55,
+      })
+    );
+  }
+
+  private renderDragPillLayer(): void {
+    const layer = this.svg.querySelector("#drag-pill-layer");
+    if (!layer) return;
+    layer.innerHTML = "";
+    if (!this.state) return;
+    const { x0, x1, y0, y1 } = this.plotBounds();
+
+    if (this.draggingNodeId) {
+      const node = this.state.nodes.find((n) => n.id === this.draggingNodeId);
+      if (!node) return;
+      const curveVal = this.getCurveValueAt(node.strike, node.value);
+      const cx = this.xToPx(node.strike);
+      const cy = Math.max(y0, Math.min(y1, this.yToPx(curveVal)));
+      const pct = ((node.strike - this.state.chain.spot) / this.state.chain.spot) * 100;
+      const pctStr = Math.abs(pct) < 0.05 ? "0.0%" : `${pct > 0 ? "+" : ""}${pct.toFixed(1)}%`;
+
+      const textStr = this.state.blocked
+        ? `Limit · ${formatInrFull(curveVal)}`
+        : `${Math.round(node.strike).toLocaleString("en-IN")} (${pctStr}) · ${formatInrFull(curveVal)}`;
+      const bgColor = this.state.blocked ? "#BE123C" : "#0F172A";
+      const anchorY = cy < y0 + 54 ? cy + 36 : cy - 28;
+
+      this.appendFloatingPill(layer, cx, anchorY, textStr, bgColor);
+      return;
+    }
+
+    if (this.draggingCurve && this.state.blocked && this.dragPointerSvg) {
+      const px = Math.max(x0 + 60, Math.min(x1 - 60, this.dragPointerSvg.x));
+      const py = Math.max(y0 + 36, Math.min(y1 - 20, this.dragPointerSvg.y - 18));
+      this.appendFloatingPill(layer, px, py, "Limit · Curve shift blocked", "#BE123C");
+    }
+  }
+
+  private appendFloatingPill(
+    parent: Element,
+    centerX: number,
+    centerY: number,
+    label: string,
+    bgFill: string
+  ): void {
+    const { x0, x1 } = this.plotBounds();
+    const pillGroup = el("g", { class: "drag-pill", filter: "url(#pill-shadow)" });
+    // Compute deterministic width without forced synchronous getBBox() layout reads during drag
+    const pillWidth = Math.max(96, Math.ceil(label.length * 7.6 + 24));
+    const pillHeight = 26;
+    const clampedCx = Math.max(
+      x0 + pillWidth / 2 + 4,
+      Math.min(x1 - pillWidth / 2 - 4, centerX)
+    );
+
+    const rect = el("rect", {
+      x: clampedCx - pillWidth / 2,
+      y: centerY - pillHeight / 2,
+      width: pillWidth,
+      height: pillHeight,
+      rx: 6,
+      fill: bgFill,
+    });
+    const text = el("text", {
+      x: clampedCx,
+      y: centerY + 4.5,
+      "text-anchor": "middle",
+      class: "drag-pill-text",
+    });
+    text.textContent = label;
+    pillGroup.appendChild(rect);
+    pillGroup.appendChild(text);
+    parent.appendChild(pillGroup);
   }
 
   public render(): void {
     if (!this.state) return;
-    const { chain, nodes, fit } = this.state;
+    const activeEl = document.activeElement as Element | null;
+    if (activeEl?.getAttribute("data-node-id")) {
+      this.focusedNodeId = activeEl.getAttribute("data-node-id");
+    }
+    const restoreFocusId = this.focusedNodeId;
+
+    const { chain, nodes, fit, blocked } = this.state;
     const sorted = [...nodes].sort((a, b) => a.strike - b.strike);
     const { x0, x1, y0, y1 } = this.plotBounds();
     const [d0, d1] = this.xDomain();
     const [yMin, yMax] = this.yDomain;
     const yZeroPx = Math.max(y0, Math.min(y1, this.yToPx(0)));
 
-    this.svg.setAttribute("viewBox", `0 0 ${this.width} ${this.height}`);
-    this.svg.setAttribute("width", String(this.width));
-    this.svg.setAttribute("height", String(this.height));
-    this.svg.innerHTML = "";
+    this.isRendering = true;
+    try {
+      this.svg.setAttribute("viewBox", `0 0 ${this.width} ${this.height}`);
+      this.svg.setAttribute("width", String(this.width));
+      this.svg.setAttribute("height", String(this.height));
+      this.svg.innerHTML = "";
 
-    // Clip paths for profit (above ₹0) and loss (below ₹0)
+    // Defs: clip paths, subtle vertical profit/loss gradients, crisp handle/pill shadows
     const defs = el("defs");
     const clipPlot = el("clipPath", { id: "clip-plot" });
     clipPlot.appendChild(el("rect", { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }));
@@ -411,17 +560,85 @@ export class PayoffChart {
       el("rect", { x: x0, y: yZeroPx, width: x1 - x0, height: Math.max(0, y1 - yZeroPx) })
     );
     defs.appendChild(clipLoss);
+
+    const gradProfit = el("linearGradient", {
+      id: "grad-profit",
+      x1: "0",
+      y1: "0",
+      x2: "0",
+      y2: "1",
+    });
+    gradProfit.appendChild(
+      el("stop", { offset: "0%", "stop-color": "#059669", "stop-opacity": 0.2 })
+    );
+    gradProfit.appendChild(
+      el("stop", { offset: "100%", "stop-color": "#059669", "stop-opacity": 0.03 })
+    );
+    defs.appendChild(gradProfit);
+
+    const gradLoss = el("linearGradient", {
+      id: "grad-loss",
+      x1: "0",
+      y1: "0",
+      x2: "0",
+      y2: "1",
+    });
+    gradLoss.appendChild(
+      el("stop", { offset: "0%", "stop-color": "#E11D48", "stop-opacity": 0.03 })
+    );
+    gradLoss.appendChild(
+      el("stop", { offset: "100%", "stop-color": "#E11D48", "stop-opacity": 0.18 })
+    );
+    defs.appendChild(gradLoss);
+
+    const nodeShadow = el("filter", {
+      id: "node-shadow",
+      x: "-50%",
+      y: "-50%",
+      width: "200%",
+      height: "200%",
+    });
+    nodeShadow.appendChild(
+      el("feDropShadow", {
+        dx: 0,
+        dy: 1.5,
+        stdDeviation: 2,
+        "flood-color": "#0F172A",
+        "flood-opacity": 0.18,
+      })
+    );
+    defs.appendChild(nodeShadow);
+
+    const pillShadow = el("filter", {
+      id: "pill-shadow",
+      x: "-25%",
+      y: "-25%",
+      width: "150%",
+      height: "180%",
+    });
+    pillShadow.appendChild(
+      el("feDropShadow", {
+        dx: 0,
+        dy: 3,
+        stdDeviation: 4,
+        "flood-color": "#0F172A",
+        "flood-opacity": 0.18,
+      })
+    );
+    defs.appendChild(pillShadow);
+
     this.svg.appendChild(defs);
 
-    // Subtle plot background
+    // Crisp plot surface
     this.svg.appendChild(
       el("rect", {
         x: x0,
         y: y0,
         width: x1 - x0,
         height: y1 - y0,
-        fill: "#FAFBFC",
-        stroke: "#E2E6ED",
+        rx: 4,
+        fill: "#FAFCFF",
+        stroke: "#E2E8F0",
         "stroke-width": 1,
       })
     );
@@ -440,14 +657,14 @@ export class PayoffChart {
           x2: x1,
           y1: py,
           y2: py,
-          stroke: isZero ? "#64748B" : "#E6EAF0",
-          "stroke-width": isZero ? 1.4 : 1,
+          stroke: isZero ? "#475569" : "#E8EDF4",
+          "stroke-width": isZero ? 1.35 : 1,
           "stroke-dasharray": isZero ? "none" : "2 4",
         })
       );
       const label = el("text", {
         x: x0 - 10,
-        y: py + 4,
+        y: py + 4.5,
         "text-anchor": "end",
         class: isZero ? "axis-label is-zero" : "axis-label",
       });
@@ -455,20 +672,28 @@ export class PayoffChart {
       gridGroup.appendChild(label);
     }
 
-    // Vertical X gridlines & strike labels
-    const targetXCount = this.width < 520 ? 4 : 6;
-    const rawXStep = niceStep(d1 - d0, targetXCount);
-    const xStep = Math.max(chain.contract.strike_step, Math.round(rawXStep / chain.contract.strike_step) * chain.contract.strike_step);
-    const xStart = Math.ceil(d0 / xStep) * xStep;
-    for (let xv = xStart; xv <= d1 + 1e-6; xv += xStep) {
+    // Vertical X gridlines & strike labels centered symmetrically around spot
+    const xStep = this.width < 460 ? 1000 : 500;
+    const spotStrike = snapToStrike(chain.spot, chain.contract.strike_step);
+    const xTicks: number[] = [];
+    for (let xv = spotStrike; xv >= d0 - 1e-6; xv -= xStep) {
+      xTicks.push(xv);
+    }
+    for (let xv = spotStrike + xStep; xv <= d1 + 1e-6; xv += xStep) {
+      xTicks.push(xv);
+    }
+    xTicks.sort((a, b) => a - b);
+
+    for (const xv of xTicks) {
       const px = this.xToPx(xv);
+      if (px < x0 + 8 || px > x1 - 8) continue;
       gridGroup.appendChild(
         el("line", {
           x1: px,
           x2: px,
           y1: y0,
           y2: y1,
-          stroke: "#EDF0F5",
+          stroke: "#F1F5F9",
           "stroke-width": 1,
         })
       );
@@ -484,16 +709,16 @@ export class PayoffChart {
       const pct = ((xv - chain.spot) / chain.spot) * 100;
       const tPct = el("text", {
         x: px,
-        y: y1 + 36,
+        y: y1 + 38,
         "text-anchor": "middle",
         class: "axis-sublabel",
       });
-      tPct.textContent = `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%`;
+      tPct.textContent = Math.abs(pct) < 0.05 ? "0.0%" : `${pct > 0 ? "+" : ""}${pct.toFixed(1)}%`;
       gridGroup.appendChild(tPct);
     }
     this.svg.appendChild(gridGroup);
 
-    // Current spot reference line
+    // Spot 24,500 reference guide
     const spotPx = this.xToPx(chain.spot);
     if (spotPx >= x0 && spotPx <= x1) {
       const spotGroup = el("g", { class: "spot-guide" });
@@ -503,10 +728,17 @@ export class PayoffChart {
           x2: spotPx,
           y1: y0,
           y2: y1,
-          stroke: "#0F172A",
+          stroke: "#334155",
           "stroke-width": 1.25,
-          "stroke-dasharray": "5 4",
+          "stroke-dasharray": "4 4",
           opacity: 0.45,
+        })
+      );
+      spotGroup.appendChild(
+        el("path", {
+          d: `M${(spotPx - 4).toFixed(1)},${y0 - 4} L${(spotPx + 4).toFixed(1)},${y0 - 4} L${spotPx.toFixed(1)},${y0 + 1} Z`,
+          fill: "#334155",
+          opacity: 0.75,
         })
       );
       const spotLabel = el("text", {
@@ -520,9 +752,28 @@ export class PayoffChart {
       this.svg.appendChild(spotGroup);
     }
 
-    // Achievable (fitted) curve with split profit/loss shading & stroke
-    if (fit?.fitted_values && fit.spot_grid.length >= 2) {
-      const pts = fit.spot_grid.map((s, i) => [this.xToPx(s), this.yToPx(fit.fitted_values![i])]);
+    // Unified expiry payoff curve directly matching option legs
+    const curveXs =
+      fit?.fitted_values && fit.spot_grid.length >= 2
+        ? fit.spot_grid
+        : sorted.map((n) => n.strike);
+    const curveYs =
+      fit?.fitted_values && fit.spot_grid.length >= 2
+        ? fit.fitted_values
+        : sorted.map((n) => n.value);
+
+    const nodeScreenCoords = sorted.map((node) => {
+      const val = this.getCurveValueAt(node.strike, node.value);
+      return {
+        node,
+        val,
+        cx: this.xToPx(node.strike),
+        cy: Math.max(y0, Math.min(y1, this.yToPx(val))),
+      };
+    });
+
+    if (curveXs.length >= 2) {
+      const pts = curveXs.map((s, i) => [this.xToPx(s), this.yToPx(curveYs[i])]);
       const lineD = pts
         .map(([px, py], i) => `${i === 0 ? "M" : "L"}${px.toFixed(1)},${py.toFixed(1)}`)
         .join(" ");
@@ -530,24 +781,22 @@ export class PayoffChart {
         1
       )} L${pts[0][0].toFixed(1)},${yZeroPx.toFixed(1)} Z`;
 
-      const fitGroup = el("g", { class: "achievable-layer" });
-      fitGroup.appendChild(
+      const payoffGroup = el("g", { class: "payoff-layer" });
+      payoffGroup.appendChild(
         el("path", {
           d: areaD,
-          fill: "#047857",
-          opacity: 0.11,
+          fill: "url(#grad-profit)",
           "clip-path": "url(#clip-profit)",
         })
       );
-      fitGroup.appendChild(
+      payoffGroup.appendChild(
         el("path", {
           d: areaD,
-          fill: "#BE123C",
-          opacity: 0.1,
+          fill: "url(#grad-loss)",
           "clip-path": "url(#clip-loss)",
         })
       );
-      fitGroup.appendChild(
+      payoffGroup.appendChild(
         el("path", {
           d: lineD,
           fill: "none",
@@ -558,7 +807,7 @@ export class PayoffChart {
           "clip-path": "url(#clip-profit)",
         })
       );
-      fitGroup.appendChild(
+      payoffGroup.appendChild(
         el("path", {
           d: lineD,
           fill: "none",
@@ -570,123 +819,150 @@ export class PayoffChart {
         })
       );
 
-      // Active leg strike kink dots on achievable curve
-      if (fit.analysis?.kinks) {
-        for (const k of fit.analysis.kinks) {
-          if (k.strike < d0 || k.strike > d1) continue;
-          const kVal = this.state.mode === "net_pnl" ? k.net_pnl : k.gross_payoff;
-          const kx = this.xToPx(k.strike);
-          const ky = this.yToPx(kVal);
-          if (ky < y0 || ky > y1) continue;
-          fitGroup.appendChild(
-            el("circle", {
-              cx: kx,
-              cy: ky,
-              r: 3.5,
-              fill: kVal >= 0 ? "#047857" : "#BE123C",
-              stroke: "#FFFFFF",
-              "stroke-width": 1.25,
-            })
-          );
+      // Wide invisible curve body hit target for vertical shift drag
+      const curveHit = el("path", {
+        d: lineD,
+        fill: "none",
+        stroke: "transparent",
+        "stroke-width": 20,
+        class: "curve-drag-hit",
+        "clip-path": "url(#clip-plot)",
+      });
+      curveHit.addEventListener("pointerdown", (e: PointerEvent) => {
+        if (!this.state || e.button !== 0) return;
+        e.preventDefault();
+        this.refreshSvgRect();
+        this.draggingCurve = true;
+        this.dragStartClientY = e.clientY;
+        this.dragCurveBaseNodes = [...this.state.nodes]
+          .sort((a, b) => a.strike - b.strike)
+          .map((n) => ({ ...n }));
+        this.dragPointerSvg = this.clientToSvg(e.clientX, e.clientY);
+        this.lastShiftDelta = 0;
+        this.clearHover();
+        this.svg.classList.add("is-dragging");
+        try {
+          this.svg.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore pointer capture errors on synthetic events
         }
-      }
+      });
+      payoffGroup.appendChild(curveHit);
 
-      // Break-even markers on ₹0 line (placed cleanly away from the curve slope with white halo)
-      if (fit.analysis?.break_evens && this.state.mode === "net_pnl") {
+      // Break-even markers on ₹0 placed in the open quadrant clear of curve slope & nodes
+      if (fit?.analysis?.break_evens && fit.fitted_values) {
         const beInWindow = fit.analysis.break_evens.filter((be) => be >= d0 && be <= d1);
+        const placedBoxes: Array<{ x0: number; x1: number; y: number }> = [];
+
         for (const be of beInWindow) {
           const bx = this.xToPx(be);
           const eps = Math.max((d1 - d0) * 0.01, 1);
-          const valRight = this.samplePiecewise(fit.spot_grid, fit.fitted_values!, be + eps);
-          // If curve rises into profit on the right, place BE label below ₹0; otherwise above
-          const labelY = valRight >= 0 ? Math.min(y1 - 8, yZeroPx + 20) : Math.max(y0 + 16, yZeroPx - 12);
-          const clampedX = Math.max(x0 + 38, Math.min(x1 - 38, bx));
+          const valRight = this.samplePiecewise(fit.spot_grid, fit.fitted_values, be + eps);
+          const rising = valRight >= 0;
+          const labelText = `BE ${Math.round(be).toLocaleString("en-IN")}`;
+          const labelW = labelText.length * 7.4;
 
-          fitGroup.appendChild(
+          // Rising slope leaves bottom-right & top-left open; falling leaves top-right & bottom-left open
+          const candidates: Array<{ x: number; y: number; anchor: "start" | "end" }> = rising
+            ? [
+                { x: bx + 8, y: Math.min(y1 - 10, yZeroPx + 20), anchor: "start" },
+                { x: bx - 8, y: Math.max(y0 + 18, yZeroPx - 12), anchor: "end" },
+                { x: bx + 8, y: Math.max(y0 + 18, yZeroPx - 12), anchor: "start" },
+              ]
+            : [
+                { x: bx + 8, y: Math.max(y0 + 18, yZeroPx - 12), anchor: "start" },
+                { x: bx - 8, y: Math.min(y1 - 10, yZeroPx + 20), anchor: "end" },
+                { x: bx - 8, y: Math.max(y0 + 18, yZeroPx - 12), anchor: "end" },
+              ];
+
+          const fits = (c: { x: number; y: number; anchor: "start" | "end" }) => {
+            const left = c.anchor === "start" ? c.x : c.x - labelW;
+            const right = c.anchor === "start" ? c.x + labelW : c.x;
+            if (left < x0 + 4 || right > x1 - 4) return false;
+            for (const nc of nodeScreenCoords) {
+              if (nc.cx >= left - 14 && nc.cx <= right + 14 && Math.abs(nc.cy - c.y) < 18) {
+                return false;
+              }
+            }
+            for (const prev of placedBoxes) {
+              if (right >= prev.x0 - 6 && left <= prev.x1 + 6 && Math.abs(prev.y - c.y) < 16) {
+                return false;
+              }
+            }
+            return true;
+          };
+
+          const chosen = candidates.find(fits) ?? candidates[0];
+          const chosenLeft = chosen.anchor === "start" ? chosen.x : chosen.x - labelW;
+          const chosenRight = chosen.anchor === "start" ? chosen.x + labelW : chosen.x;
+          const clampedX =
+            chosen.anchor === "start"
+              ? Math.max(x0 + 4, Math.min(x1 - labelW - 4, chosen.x))
+              : Math.max(x0 + labelW + 4, Math.min(x1 - 4, chosen.x));
+          placedBoxes.push({ x0: chosenLeft, x1: chosenRight, y: chosen.y });
+
+          payoffGroup.appendChild(
             el("circle", {
               cx: bx,
               cy: yZeroPx,
               r: 4,
               fill: "#0F172A",
               stroke: "#FFFFFF",
-              "stroke-width": 1.5,
+              "stroke-width": 1.75,
             })
           );
           const beLabel = el("text", {
             x: clampedX,
-            y: labelY,
-            "text-anchor": "middle",
+            y: chosen.y,
+            "text-anchor": chosen.anchor,
             class: "be-label",
           });
-          beLabel.textContent = `BE ${Math.round(be).toLocaleString("en-IN")}`;
-          fitGroup.appendChild(beLabel);
+          beLabel.textContent = labelText;
+          payoffGroup.appendChild(beLabel);
         }
       }
 
-      this.svg.appendChild(fitGroup);
+      this.svg.appendChild(payoffGroup);
     }
 
-    // Target curve line (dashed cobalt + wide invisible vertical-shift drag hit area)
-    const targetPts = sorted.map((n) => [this.xToPx(n.strike), this.yToPx(n.value)]);
-    const targetD = targetPts
-      .map(([px, py], i) => `${i === 0 ? "M" : "L"}${px.toFixed(1)},${py.toFixed(1)}`)
-      .join(" ");
+    // Hover crosshair layer sits beneath draggable nodes so handles stay crisp on top
+    this.svg.appendChild(el("g", { id: "hover-layer", "pointer-events": "none" }));
 
-    const targetGroup = el("g", { class: "target-layer" });
-    const curveHit = el("path", {
-      d: targetD,
-      fill: "none",
-      stroke: "transparent",
-      "stroke-width": 18,
-      class: "curve-drag-hit",
-      "clip-path": "url(#clip-plot)",
-    });
-    curveHit.addEventListener("pointerdown", (e: PointerEvent) => {
-      e.preventDefault();
-      this.draggingCurve = true;
-      this.dragStartClientY = e.clientY;
-      this.dragStartValues = new Map(sorted.map((n) => [n.id, n.value]));
-      this.svg.classList.add("is-dragging");
-      try {
-        (e.target as Element).setPointerCapture(e.pointerId);
-      } catch {
-        // Ignore capture errors on synthetic pointer events
-      }
-    });
-    targetGroup.appendChild(curveHit);
+    // Ghost tether layer (populated during blocked node drag)
+    this.svg.appendChild(el("g", { id: "ghost-layer", "pointer-events": "none" }));
 
-    targetGroup.appendChild(
-      el("path", {
-        d: targetD,
-        fill: "none",
-        stroke: "#1D4ED8",
-        "stroke-width": 2.25,
-        "stroke-dasharray": "6 4",
-        "stroke-linejoin": "round",
-        "pointer-events": "none",
-        "clip-path": "url(#clip-plot)",
-      })
-    );
-    this.svg.appendChild(targetGroup);
-
-    // Draggable control nodes on both sides of spot
+    // Tactile draggable control nodes seated directly on the payoff curve
     const nodesGroup = el("g", { class: "nodes-layer" });
-    sorted.forEach((node, idx) => {
-      const cx = this.xToPx(node.strike);
-      const cy = this.yToPx(node.value);
+    const roundedYMin = Math.round(yMin);
+    const roundedYMax = Math.round(yMax);
+
+    nodeScreenCoords.forEach(({ node, val, cx, cy }, idx) => {
       const isDragged = this.draggingNodeId === node.id;
-      const isBoundary = idx === 0 || idx === sorted.length - 1;
+      const isNodeBlocked = isDragged && blocked;
+      const isBoundary = idx === 0 || idx === nodeScreenCoords.length - 1;
+      const strikeRounded = Math.round(node.strike);
+      const valRounded = Math.round(val);
 
       const g = el("g", {
-        class: `node-handle${node.isSpotAnchor ? " is-spot" : ""}${isDragged ? " is-active" : ""}`,
+        class: `node-handle${node.isSpotAnchor ? " is-spot" : ""}${isDragged ? " is-active" : ""}${
+          isNodeBlocked ? " is-blocked" : ""
+        }`,
         tabindex: 0,
         role: "slider",
-        "aria-label": `Target node at strike ${node.strike}, payoff ${formatInrFull(node.value)}`,
-        "aria-valuenow": Math.round(node.value),
+        "aria-label": `${
+          node.isSpotAnchor ? "Spot anchor node" : "Payoff node"
+        } at strike ${strikeRounded.toLocaleString("en-IN")}`,
+        "aria-valuemin": roundedYMin,
+        "aria-valuemax": roundedYMax,
+        "aria-valuenow": valRounded,
+        "aria-valuetext": `Strike ${strikeRounded.toLocaleString("en-IN")}, expiry P&L ${formatInrFull(
+          val
+        )}`,
         "data-node-id": node.id,
+        "data-strike": strikeRounded,
       });
 
-      // Invisible touch-friendly target
+      // Generous invisible touch & pointer hit target
       g.appendChild(
         el("circle", {
           cx,
@@ -697,87 +973,169 @@ export class PayoffChart {
         })
       );
 
-      if (isDragged || node.isSpotAnchor) {
-        g.appendChild(
-          el("circle", {
-            cx,
-            cy,
-            r: isDragged ? 12 : 10,
-            fill: "#1D4ED8",
-            opacity: isDragged ? 0.2 : 0.12,
-          })
-        );
-      }
-
+      // Interactive aura ring
+      const auraR = isNodeBlocked ? 17 : isDragged ? 16 : node.isSpotAnchor ? 12.5 : 14;
+      const auraFill = isNodeBlocked
+        ? "#BE123C"
+        : isDragged
+          ? "#1D4ED8"
+          : node.isSpotAnchor
+            ? "#0F172A"
+            : "#1D4ED8";
+      const auraOpacity = isNodeBlocked
+        ? 0.16
+        : isDragged
+          ? 0.18
+          : node.isSpotAnchor
+            ? 0.08
+            : 0;
       g.appendChild(
         el("circle", {
           cx,
           cy,
-          r: isDragged ? 7.5 : node.isSpotAnchor ? 7 : 6,
-          fill: isDragged ? "#1D4ED8" : "#FFFFFF",
-          stroke: "#1D4ED8",
-          "stroke-width": 2.5,
-          class: "node-dot",
+          r: auraR,
+          fill: auraFill,
+          opacity: auraOpacity,
+          class: "node-aura",
         })
       );
 
-      if (isDragged) {
-        const tagY = cy < y0 + 44 ? cy + 28 : cy - 16;
-        const pct = ((node.strike - chain.spot) / chain.spot) * 100;
-        const pillText = `${Math.round(node.strike).toLocaleString("en-IN")} (${
-          pct >= 0 ? "+" : ""
-        }${pct.toFixed(1)}%) · ${formatInrFull(node.value)}`;
-        const txt = el("text", {
-          x: Math.max(x0 + 75, Math.min(x1 - 75, cx)),
-          y: tagY,
-          "text-anchor": "middle",
-          class: "drag-readout",
-        });
-        txt.textContent = pillText;
-        g.appendChild(txt);
+      // Crisp resistance ring when blocked at an unachievable boundary
+      if (isNodeBlocked) {
+        g.appendChild(
+          el("circle", {
+            cx,
+            cy,
+            r: 13.5,
+            fill: "none",
+            stroke: "#BE123C",
+            "stroke-width": 1.5,
+            "stroke-dasharray": "3 2",
+            opacity: 0.85,
+          })
+        );
       }
 
+      // Precision white collar with subtle shadow lifting cleanly off the curve
+      const collarR = isDragged ? 9.5 : node.isSpotAnchor ? 9 : 8.5;
+      const collarStroke = isNodeBlocked
+        ? "#BE123C"
+        : isDragged
+          ? "#1D4ED8"
+          : node.isSpotAnchor
+            ? "#0F172A"
+            : "#CBD5E1";
+      g.appendChild(
+        el("circle", {
+          cx,
+          cy,
+          r: collarR,
+          fill: "#FFFFFF",
+          stroke: collarStroke,
+          "stroke-width": isDragged || node.isSpotAnchor ? 1.5 : 1.15,
+          filter: "url(#node-shadow)",
+          class: "node-collar",
+        })
+      );
+
+      // Semantic dark/cobalt/crimson handle core
+      const coreR = isDragged ? 6 : 5.3;
+      const coreFill = isNodeBlocked ? "#BE123C" : isDragged ? "#1D4ED8" : "#0F172A";
+      g.appendChild(
+        el("circle", {
+          cx,
+          cy,
+          r: coreR,
+          fill: coreFill,
+          class: "node-core",
+        })
+      );
+
+      // Tactile micro horizontal grip ticks signaling direct manipulation
+      const tickHalf = 2.3;
+      const tickOffset = 1.6;
+      g.appendChild(
+        el("line", {
+          x1: cx - tickHalf,
+          x2: cx + tickHalf,
+          y1: cy - tickOffset,
+          y2: cy - tickOffset,
+          stroke: "#FFFFFF",
+          "stroke-width": 1.25,
+          "stroke-linecap": "round",
+          opacity: 0.92,
+          "pointer-events": "none",
+        })
+      );
+      g.appendChild(
+        el("line", {
+          x1: cx - tickHalf,
+          x2: cx + tickHalf,
+          y1: cy + tickOffset,
+          y2: cy + tickOffset,
+          stroke: "#FFFFFF",
+          "stroke-width": 1.25,
+          "stroke-linecap": "round",
+          opacity: 0.92,
+          "pointer-events": "none",
+        })
+      );
+
       g.addEventListener("pointerdown", (e: PointerEvent) => {
+        if (e.button !== 0) return;
         e.preventDefault();
         e.stopPropagation();
+        this.refreshSvgRect();
         this.draggingNodeId = node.id;
+        this.dragPointerSvg = this.clientToSvg(e.clientX, e.clientY);
+        this.lastAttemptKey = null;
+        this.clearHover();
         this.svg.classList.add("is-dragging");
         this.render();
         try {
-          g.setPointerCapture(e.pointerId);
+          this.svg.setPointerCapture(e.pointerId);
         } catch {
-          // Ignore capture errors
+          // Ignore pointer capture errors on synthetic events
+        }
+      });
+
+      g.addEventListener("focus", () => {
+        this.focusedNodeId = node.id;
+      });
+      g.addEventListener("blur", () => {
+        if (!this.isRendering && this.focusedNodeId === node.id) {
+          this.focusedNodeId = null;
         }
       });
 
       g.addEventListener("keydown", (e: KeyboardEvent) => {
         if (!this.state) return;
-        const stepY = e.shiftKey ? 5000 : 1000;
+        const stepY = e.shiftKey ? 10000 : 4000;
         const strikeStep = this.state.chain.contract.strike_step;
-        let nextY = node.value;
+        let nextY = val;
         let nextStrike = node.strike;
         let handled = true;
 
-        if (e.key === "ArrowUp") nextY += stepY;
-        else if (e.key === "ArrowDown") nextY -= stepY;
+        if (e.key === "ArrowUp") nextY = Math.round((val + stepY) / 250) * 250;
+        else if (e.key === "ArrowDown") nextY = Math.round((val - stepY) / 250) * 250;
         else if (e.key === "ArrowLeft" && !isBoundary && !node.isSpotAnchor) {
-          nextStrike = Math.max(sorted[idx - 1].strike + strikeStep, node.strike - strikeStep);
+          nextStrike = Math.max(
+            nodeScreenCoords[idx - 1].node.strike + strikeStep,
+            node.strike - strikeStep
+          );
         } else if (e.key === "ArrowRight" && !isBoundary && !node.isSpotAnchor) {
-          nextStrike = Math.min(sorted[idx + 1].strike - strikeStep, node.strike + strikeStep);
-        } else if ((e.key === "Delete" || e.key === "Backspace") && !isBoundary && !node.isSpotAnchor && sorted.length > 3) {
-          e.preventDefault();
-          this.callbacks.onDeleteNode(node.id);
-          return;
+          nextStrike = Math.min(
+            nodeScreenCoords[idx + 1].node.strike - strikeStep,
+            node.strike + strikeStep
+          );
         } else {
           handled = false;
         }
 
         if (handled) {
           e.preventDefault();
-          const updated = sorted.map((n) =>
-            n.id === node.id ? { ...n, strike: nextStrike, value: nextY } : n
-          );
-          this.callbacks.onNodesChange(updated, false);
+          this.focusedNodeId = node.id;
+          this.callbacks.onNodeMove(node.id, nextStrike, nextY, false);
         }
       });
 
@@ -785,7 +1143,25 @@ export class PayoffChart {
     });
     this.svg.appendChild(nodesGroup);
 
-    // Hover crosshair layer
-    this.svg.appendChild(el("g", { id: "hover-layer", "pointer-events": "none" }));
+    // Floating drag pill layer above nodes
+    this.svg.appendChild(el("g", { id: "drag-pill-layer", "pointer-events": "none" }));
+
+    // Populate ghost tether & floating drag pill when actively dragging
+    this.renderGhostLayer();
+    this.renderDragPillLayer();
+    } finally {
+      this.isRendering = false;
+    }
+
+    // Restore keyboard focus cleanly after re-render
+    if (restoreFocusId && !this.draggingNodeId) {
+      const target = this.svg.querySelector<SVGGElement>(
+        `[data-node-id="${restoreFocusId}"]`
+      );
+      if (target && document.activeElement !== target) {
+        this.focusedNodeId = restoreFocusId;
+        target.focus({ preventScroll: true });
+      }
+    }
   }
 }

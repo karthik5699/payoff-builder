@@ -1,10 +1,10 @@
-import type { ControlNode, OptionChain } from "./engine/types";
+import type { ControlNode, OptionChain, OptionQuote } from "./engine/types";
 
 export type PresetId =
   | "bull_spread"
+  | "bear_spread"
   | "range_bound"
   | "big_move"
-  | "bear_spread"
   | "butterfly"
   | "flat";
 
@@ -15,28 +15,42 @@ export interface PresetMeta {
 }
 
 export const PRESETS: PresetMeta[] = [
-  { id: "bull_spread", label: "Bullish spread", summary: "Capped upside profit, limited downside" },
+  { id: "bull_spread", label: "Bullish", summary: "Capped upside profit, defined downside risk" },
+  { id: "bear_spread", label: "Bearish", summary: "Profit if NIFTY falls, defined upside risk" },
   { id: "range_bound", label: "Range bound", summary: "Profit near spot, protected wings" },
-  { id: "big_move", label: "Big move", summary: "Profit on sharp rally or sell-off" },
-  { id: "bear_spread", label: "Bearish spread", summary: "Profit if NIFTY falls below spot" },
-  { id: "butterfly", label: "Pin at spot", summary: "Peak payoff right around spot strike" },
-  { id: "flat", label: "Flat line", summary: "Start from zero and shape every node" },
+  { id: "big_move", label: "Big move", summary: "Profit on a sharp rally or sell-off" },
+  { id: "butterfly", label: "Butterfly", summary: "Peak payoff centered right around spot" },
+  { id: "flat", label: "Flat", summary: "Start from zero and shape every node" },
 ];
 
 export function snapToStrike(value: number, step: number): number {
   return Math.round(value / step) * step;
 }
 
+function findNearestQuote(chain: OptionChain, strike: number): OptionQuote | null {
+  if (chain.quotes.length === 0) return null;
+  let best = chain.quotes[0];
+  let bestDist = Math.abs(best.strike - strike);
+  for (let i = 1; i < chain.quotes.length; i++) {
+    const d = Math.abs(chain.quotes[i].strike - strike);
+    if (d < bestDist) {
+      bestDist = d;
+      best = chain.quotes[i];
+    }
+  }
+  return best;
+}
+
 /**
- * Generates 9 evenly distributed listed strikes inside [spot*(1-windowPct), spot*(1+windowPct)]:
- * 4 nodes left of the spot strike, 1 anchor at the spot strike, and 4 nodes right of spot.
+ * Generates 7 evenly spaced listed strikes inside [spot*(1-windowPct), spot*(1+windowPct)]:
+ * 3 nodes left of the spot strike, 1 anchor at the spot strike, and 3 nodes right of spot.
  */
 export function buildNodeStrikes(chain: OptionChain, windowPct: number): number[] {
   const step = chain.contract.strike_step;
   const spotStrike = snapToStrike(chain.spot, step);
-  const halfSpan = Math.max(4 * step, snapToStrike(chain.spot * windowPct, step));
+  const halfSpan = Math.max(3 * step, snapToStrike(chain.spot * windowPct, step));
 
-  const fractions = [-1, -0.72, -0.45, -0.2, 0, 0.2, 0.45, 0.72, 1];
+  const fractions = [-1, -0.64, -0.32, 0, 0.32, 0.64, 1];
   const minListed = chain.quotes[0].strike;
   const maxListed = chain.quotes[chain.quotes.length - 1].strike;
 
@@ -58,55 +72,86 @@ export function buildPresetNodes(
   preset: PresetId
 ): ControlNode[] {
   const strikes = buildNodeStrikes(chain, windowPct);
-  const spotStrike = strikes[4];
+  const spotIdx = 3;
+  const spotStrike = strikes[spotIdx];
   const lot = chain.contract.lot_size;
-  const halfSpan = Math.max(strikes[8] - spotStrike, 1);
+
+  const kLeftOuter = strikes[1];
+  const kLeftInner = strikes[2];
+  const kRightInner = strikes[4];
+  const kRightOuter = strikes[5];
+
+  const qSpot = findNearestQuote(chain, spotStrike);
+  const qLeftOuter = findNearestQuote(chain, kLeftOuter);
+  const qLeftInner = findNearestQuote(chain, kLeftInner);
+  const qRightInner = findNearestQuote(chain, kRightInner);
+  const qRightOuter = findNearestQuote(chain, kRightOuter);
 
   return strikes.map((strike, idx) => {
-    const d = strike - spotStrike;
-    const norm = d / halfSpan; // -1 .. +1
     let val = 0;
 
     switch (preset) {
       case "bull_spread": {
-        // Classic bull call spread shape: flat loss below spot, rising through +2.5%, capped above
-        const kLow = spotStrike - 0.1 * halfSpan;
-        const kHigh = spotStrike + 0.5 * halfSpan;
-        const width = kHigh - kLow;
-        const debit = 0.44 * width;
-        val = lot * (Math.max(strike - kLow, 0) - Math.max(strike - kHigh, 0) - debit);
-        break;
-      }
-      case "range_bound": {
-        // Iron condor shape: profit in center +-2%, defined loss outside +-4%
-        const inner = 0.38 * halfSpan;
-        const outer = 0.78 * halfSpan;
-        const wing = outer - inner;
-        const credit = 0.34 * wing;
-        const lossDist = Math.max(0, Math.abs(d) - inner);
-        val = lot * (credit - Math.min(lossDist, wing));
-        break;
-      }
-      case "big_move": {
-        // Strangle / straddle V-shape: small loss near spot, rising profit on either wing
-        const kPut = spotStrike - 0.2 * halfSpan;
-        const kCall = spotStrike + 0.2 * halfSpan;
-        const debit = 0.38 * halfSpan;
-        val = lot * (Math.max(kPut - strike, 0) + Math.max(strike - kCall, 0) - debit);
+        // Bull Call Spread: Buy ATM CE (spotStrike), Sell OTM CE (kRightOuter)
+        const buyAsk = qSpot ? qSpot.call_ask : 0.35 * (kRightOuter - spotStrike);
+        const sellBid = qRightOuter ? qRightOuter.call_bid : 0.05 * (kRightOuter - spotStrike);
+        val =
+          lot *
+          (Math.max(strike - spotStrike, 0) -
+            Math.max(strike - kRightOuter, 0) -
+            (buyAsk - sellBid));
         break;
       }
       case "bear_spread": {
-        const kHigh = spotStrike + 0.1 * halfSpan;
-        const kLow = spotStrike - 0.5 * halfSpan;
-        const width = kHigh - kLow;
-        const debit = 0.44 * width;
-        val = lot * (Math.max(kHigh - strike, 0) - Math.max(kLow - strike, 0) - debit);
+        // Bear Put Spread: Buy ATM PE (spotStrike), Sell OTM PE (kLeftOuter)
+        const buyAsk = qSpot ? qSpot.put_ask : 0.3 * (spotStrike - kLeftOuter);
+        const sellBid = qLeftOuter ? qLeftOuter.put_bid : 0.05 * (spotStrike - kLeftOuter);
+        val =
+          lot *
+          (Math.max(spotStrike - strike, 0) -
+            Math.max(kLeftOuter - strike, 0) -
+            (buyAsk - sellBid));
+        break;
+      }
+      case "range_bound": {
+        // Iron Condor: Buy kLeftOuter PE, Sell kLeftInner PE, Sell kRightInner CE, Buy kRightOuter CE
+        const pLong = qLeftOuter ? qLeftOuter.put_ask : 40;
+        const pShort = qLeftInner ? qLeftInner.put_bid : 105;
+        const cShort = qRightInner ? qRightInner.call_bid : 120;
+        const cLong = qRightOuter ? qRightOuter.call_ask : 40;
+        const netCredit = pShort - pLong + (cShort - cLong);
+        val =
+          lot *
+          (Math.max(kLeftOuter - strike, 0) -
+            Math.max(kLeftInner - strike, 0) -
+            Math.max(strike - kRightInner, 0) +
+            Math.max(strike - kRightOuter, 0) +
+            netCredit);
+        break;
+      }
+      case "big_move": {
+        // Long Strangle: Buy kLeftInner PE + Buy kRightInner CE
+        const pAsk = qLeftInner ? qLeftInner.put_ask : 110;
+        const cAsk = qRightInner ? qRightInner.call_ask : 125;
+        val =
+          lot *
+          (Math.max(kLeftInner - strike, 0) + Math.max(strike - kRightInner, 0) - (pAsk + cAsk));
         break;
       }
       case "butterfly": {
-        const wing = 0.5 * halfSpan;
-        const debit = 0.24 * wing;
-        val = lot * (Math.max(0, wing - Math.abs(d)) - debit);
+        // Iron Butterfly: Buy kLeftInner PE, Sell spotStrike PE & CE, Buy kRightInner CE
+        const pWing = qLeftInner ? qLeftInner.put_ask : 110;
+        const pAtm = qSpot ? qSpot.put_bid : 245;
+        const cAtm = qSpot ? qSpot.call_bid : 290;
+        const cWing = qRightInner ? qRightInner.call_ask : 125;
+        const netCredit = pAtm + cAtm - pWing - cWing;
+        val =
+          lot *
+          (Math.max(kLeftInner - strike, 0) -
+            Math.max(spotStrike - strike, 0) -
+            Math.max(strike - spotStrike, 0) +
+            Math.max(strike - kRightInner, 0) +
+            netCredit);
         break;
       }
       case "flat":
@@ -114,13 +159,12 @@ export function buildPresetNodes(
         break;
     }
 
-    // Round cleanly to nearest ₹250 for tidy starting handles
     const rounded = Math.round(val / 250) * 250;
     return {
       id: `n-${idx}-${strike}`,
       strike,
-      value: Number.isFinite(norm) ? rounded : 0,
-      isSpotAnchor: idx === 4,
+      value: Number.isFinite(rounded) ? rounded : 0,
+      isSpotAnchor: idx === spotIdx,
     };
   });
 }
@@ -130,10 +174,10 @@ export function buildEvaluationGrid(nodes: ControlNode[], strikeStep: number): n
   const sMin = sorted[0].strike;
   const sMax = sorted[sorted.length - 1].strike;
 
-  // Include every listed strike inside [sMin, sMax] plus exact node strikes
+  // Include every listed strike inside [sMin, sMax] up to 80 steps (covers +-5% and +-8% exactly)
   const pts = new Set<number>();
   for (const n of sorted) pts.add(n.strike);
-  const stride = sMax - sMin > 30 * strikeStep ? strikeStep * 2 : strikeStep;
+  const stride = sMax - sMin > 80 * strikeStep ? strikeStep * 2 : strikeStep;
   for (let s = sMin; s <= sMax + 1e-6; s += stride) {
     pts.add(Math.round(s / strikeStep) * strikeStep);
   }
@@ -144,7 +188,9 @@ export function interpolateNodes(nodes: ControlNode[], spotGrid: number[]): numb
   const sorted = [...nodes].sort((a, b) => a.strike - b.strike);
   const n = sorted.length;
   const leftSlope =
-    n >= 2 ? (sorted[1].value - sorted[0].value) / Math.max(sorted[1].strike - sorted[0].strike, 1e-9) : 0;
+    n >= 2
+      ? (sorted[1].value - sorted[0].value) / Math.max(sorted[1].strike - sorted[0].strike, 1e-9)
+      : 0;
   const rightSlope =
     n >= 2
       ? (sorted[n - 1].value - sorted[n - 2].value) /

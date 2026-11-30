@@ -177,5 +177,13 @@ export interface FitResponse {
   solver_backend?: "python-highs" | "wasm-highs" | "fast-preview";
 }
 
+export interface AchievableMoveResult {
+  accepted: boolean;
+  blocked: boolean;
+  blockReason: string | null;
+  nodes: ControlNode[];
+  fit: FitResponse;
+}
+
 export const ANALYSIS_DISCLAIMER =
   "Analysis only. Not investment advice, not an executable order, and not a claim of positive expected value.";
