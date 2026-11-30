@@ -768,14 +768,16 @@ body {
 
 @container workbench (max-width: 560px) {
   .segmented {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    display: flex;
+    flex-wrap: wrap;
     width: 100%;
     overflow-x: visible;
   }
 
   .segmented button {
-    padding: 0.34rem 0.35rem;
+    flex: 1 1 30%;
+    min-inline-size: max-content;
+    padding: 0.36rem 0.5rem;
     text-align: center;
   }
 }

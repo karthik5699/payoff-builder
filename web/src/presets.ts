@@ -5,8 +5,7 @@ export type PresetId =
   | "bear_spread"
   | "range_bound"
   | "big_move"
-  | "butterfly"
-  | "flat";
+  | "butterfly";
 
 export interface PresetMeta {
   id: PresetId;
@@ -20,7 +19,6 @@ export const PRESETS: PresetMeta[] = [
   { id: "range_bound", label: "Range bound", summary: "Profit near spot, protected wings" },
   { id: "big_move", label: "Big move", summary: "Profit on a sharp rally or sell-off" },
   { id: "butterfly", label: "Butterfly", summary: "Peak payoff centered right around spot" },
-  { id: "flat", label: "Flat", summary: "Start from zero and shape every node" },
 ];
 
 export function snapToStrike(value: number, step: number): number {
@@ -154,9 +152,6 @@ export function buildPresetNodes(
             netCredit);
         break;
       }
-      case "flat":
-        val = 0;
-        break;
     }
 
     const rounded = Math.round(val / 250) * 250;
