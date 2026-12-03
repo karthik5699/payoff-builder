@@ -22,7 +22,7 @@ export const PRESETS: PresetMeta[] = [
 ];
 
 export function snapToStrike(value: number, step: number): number {
-  return Math.round(value / step) * step;
+  return Number((Math.round(value / step) * step).toFixed(6));
 }
 
 function findNearestQuote(chain: OptionChain, strike: number): OptionQuote | null {
@@ -39,25 +39,41 @@ function findNearestQuote(chain: OptionChain, strike: number): OptionQuote | nul
   return best;
 }
 
+function positiveQuote(val: number | undefined, fallback: number): number {
+  return typeof val === "number" && Number.isFinite(val) && val > 0 ? val : fallback;
+}
+
 /**
  * Generates 7 evenly spaced listed strikes inside [spot*(1-windowPct), spot*(1+windowPct)]:
  * 3 nodes left of the spot strike, 1 anchor at the spot strike, and 3 nodes right of spot.
+ * Handles narrower chains safely by shrinking halfSpan symmetrically to avoid duplicate strikes.
  */
 export function buildNodeStrikes(chain: OptionChain, windowPct: number): number[] {
   const step = chain.contract.strike_step;
   const spotStrike = snapToStrike(chain.spot, step);
-  const halfSpan = Math.max(3 * step, snapToStrike(chain.spot * windowPct, step));
+  const desiredHalf = Math.max(3 * step, snapToStrike(chain.spot * windowPct, step));
 
-  const fractions = [-1, -0.64, -0.32, 0, 0.32, 0.64, 1];
+  if (chain.quotes.length === 0) {
+    const fractions = [-1, -0.64, -0.32, 0, 0.32, 0.64, 1];
+    return fractions.map((f) => snapToStrike(spotStrike + f * desiredHalf, step));
+  }
+
   const minListed = chain.quotes[0].strike;
   const maxListed = chain.quotes[chain.quotes.length - 1].strike;
+  const maxSymHalf = Math.floor(
+    Math.min(Math.max(spotStrike - minListed, 0), Math.max(maxListed - spotStrike, 0)) / step
+  ) * step;
+  const halfSpan = Math.max(3 * step, Math.min(desiredHalf, maxSymHalf > 0 ? maxSymHalf : desiredHalf));
 
+  const fractions = [-1, -0.64, -0.32, 0, 0.32, 0.64, 1];
   const strikes: number[] = [];
-  for (const frac of fractions) {
-    let s = snapToStrike(spotStrike + frac * halfSpan, step);
-    s = Math.max(minListed, Math.min(maxListed, s));
+  for (let i = 0; i < fractions.length; i++) {
+    let s = snapToStrike(spotStrike + fractions[i] * halfSpan, step);
+    const maxAllowed = snapToStrike(maxListed - (fractions.length - 1 - i) * step, step);
+    const minAllowed = snapToStrike(minListed + i * step, step);
+    s = Math.max(minAllowed, Math.min(maxAllowed, s));
     if (strikes.length > 0 && s <= strikes[strikes.length - 1]) {
-      s = Math.min(maxListed, strikes[strikes.length - 1] + step);
+      s = snapToStrike(strikes[strikes.length - 1] + step, step);
     }
     strikes.push(s);
   }
@@ -91,8 +107,8 @@ export function buildPresetNodes(
     switch (preset) {
       case "bull_spread": {
         // Bull Call Spread: Buy ATM CE (spotStrike), Sell OTM CE (kRightOuter)
-        const buyAsk = qSpot ? qSpot.call_ask : 0.35 * (kRightOuter - spotStrike);
-        const sellBid = qRightOuter ? qRightOuter.call_bid : 0.05 * (kRightOuter - spotStrike);
+        const buyAsk = positiveQuote(qSpot?.call_ask, 0.35 * (kRightOuter - spotStrike));
+        const sellBid = positiveQuote(qRightOuter?.call_bid, 0.08 * (kRightOuter - spotStrike));
         val =
           lot *
           (Math.max(strike - spotStrike, 0) -
@@ -102,8 +118,8 @@ export function buildPresetNodes(
       }
       case "bear_spread": {
         // Bear Put Spread: Buy ATM PE (spotStrike), Sell OTM PE (kLeftOuter)
-        const buyAsk = qSpot ? qSpot.put_ask : 0.3 * (spotStrike - kLeftOuter);
-        const sellBid = qLeftOuter ? qLeftOuter.put_bid : 0.05 * (spotStrike - kLeftOuter);
+        const buyAsk = positiveQuote(qSpot?.put_ask, 0.32 * (spotStrike - kLeftOuter));
+        const sellBid = positiveQuote(qLeftOuter?.put_bid, 0.08 * (spotStrike - kLeftOuter));
         val =
           lot *
           (Math.max(spotStrike - strike, 0) -
@@ -113,10 +129,10 @@ export function buildPresetNodes(
       }
       case "range_bound": {
         // Iron Condor: Buy kLeftOuter PE, Sell kLeftInner PE, Sell kRightInner CE, Buy kRightOuter CE
-        const pLong = qLeftOuter ? qLeftOuter.put_ask : 40;
-        const pShort = qLeftInner ? qLeftInner.put_bid : 105;
-        const cShort = qRightInner ? qRightInner.call_bid : 120;
-        const cLong = qRightOuter ? qRightOuter.call_ask : 40;
+        const pLong = positiveQuote(qLeftOuter?.put_ask, 45);
+        const pShort = positiveQuote(qLeftInner?.put_bid, 120);
+        const cShort = positiveQuote(qRightInner?.call_bid, 120);
+        const cLong = positiveQuote(qRightOuter?.call_ask, 45);
         const netCredit = pShort - pLong + (cShort - cLong);
         val =
           lot *
@@ -129,8 +145,8 @@ export function buildPresetNodes(
       }
       case "big_move": {
         // Long Strangle: Buy kLeftInner PE + Buy kRightInner CE
-        const pAsk = qLeftInner ? qLeftInner.put_ask : 110;
-        const cAsk = qRightInner ? qRightInner.call_ask : 125;
+        const pAsk = positiveQuote(qLeftInner?.put_ask, 120);
+        const cAsk = positiveQuote(qRightInner?.call_ask, 125);
         val =
           lot *
           (Math.max(kLeftInner - strike, 0) + Math.max(strike - kRightInner, 0) - (pAsk + cAsk));
@@ -138,10 +154,10 @@ export function buildPresetNodes(
       }
       case "butterfly": {
         // Iron Butterfly: Buy kLeftInner PE, Sell spotStrike PE & CE, Buy kRightInner CE
-        const pWing = qLeftInner ? qLeftInner.put_ask : 110;
-        const pAtm = qSpot ? qSpot.put_bid : 245;
-        const cAtm = qSpot ? qSpot.call_bid : 290;
-        const cWing = qRightInner ? qRightInner.call_ask : 125;
+        const pWing = positiveQuote(qLeftInner?.put_ask, 120);
+        const pAtm = positiveQuote(qSpot?.put_bid, 260);
+        const cAtm = positiveQuote(qSpot?.call_bid, 280);
+        const cWing = positiveQuote(qRightInner?.call_ask, 125);
         const netCredit = pAtm + cAtm - pWing - cWing;
         val =
           lot *
@@ -164,17 +180,27 @@ export function buildPresetNodes(
   });
 }
 
-export function buildEvaluationGrid(nodes: ControlNode[], strikeStep: number): number[] {
+export function buildEvaluationGrid(
+  nodes: ControlNode[],
+  strikeStep: number,
+  extraStrikes: number[] = []
+): number[] {
   const sorted = [...nodes].sort((a, b) => a.strike - b.strike);
   const sMin = sorted[0].strike;
   const sMax = sorted[sorted.length - 1].strike;
 
-  // Include every listed strike inside [sMin, sMax] up to 80 steps (covers +-5% and +-8% exactly)
+  // Always include every node strike, every exact extra kink/break-even inside [sMin, sMax],
+  // and every listed strike step inside [sMin, sMax] so kinks are never chamfered.
   const pts = new Set<number>();
-  for (const n of sorted) pts.add(n.strike);
-  const stride = sMax - sMin > 80 * strikeStep ? strikeStep * 2 : strikeStep;
+  for (const n of sorted) pts.add(Number(n.strike.toFixed(6)));
+  for (const x of extraStrikes) {
+    if (Number.isFinite(x) && x >= sMin - 1e-6 && x <= sMax + 1e-6) {
+      pts.add(Number(x.toFixed(6)));
+    }
+  }
+  const stride = sMax - sMin > 120 * strikeStep ? strikeStep * 2 : strikeStep;
   for (let s = sMin; s <= sMax + 1e-6; s += stride) {
-    pts.add(Math.round(s / strikeStep) * strikeStep);
+    pts.add(snapToStrike(s, strikeStep));
   }
   return Array.from(pts).sort((a, b) => a - b);
 }

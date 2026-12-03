@@ -1,6 +1,6 @@
 import "./styles.css";
 import { PayoffChart } from "./chart";
-import { DEFAULT_APP_CONFIG, generateSyntheticChain } from "./engine/chain";
+import { DEFAULT_APP_CONFIG, generateSyntheticChain, loadLiveChain } from "./engine/chain";
 import {
   projectAchievableCurveShift,
   projectAchievableNodeMove,
@@ -118,11 +118,13 @@ class PayoffBuilderApp {
   private lastSummarySig = "";
   private lastAnnouncedStatus = "";
   private announceTimer: number | null = null;
+  private hasManualEdit = false;
+  private pendingChain: OptionChain | null = null;
 
-  constructor(root: HTMLElement) {
+  constructor(root: HTMLElement, initialChain?: OptionChain) {
     this.root = root;
-    const contract: ContractConfig = { ...DEFAULT_APP_CONFIG.contract };
-    const chain = generateSyntheticChain(contract);
+    const chain = initialChain ?? generateSyntheticChain({ ...DEFAULT_APP_CONFIG.contract });
+    const contract: ContractConfig = { ...chain.contract };
     const windowPct = DEFAULT_APP_CONFIG.proposed_defaults.window_pct_around_spot;
     const preset: PresetId = PRESETS[0].id;
     const initialRaw = buildPresetNodes(chain, windowPct, preset);
@@ -141,14 +143,34 @@ class PayoffBuilderApp {
 
     this.renderShell();
     this.chart = new PayoffChart(this.root.querySelector<HTMLElement>("#chart-mount")!, {
-      onNodeMove: (nodeId, attemptedStrike, attemptedValue) =>
-        this.handleNodeMove(nodeId, attemptedStrike, attemptedValue),
+      onNodeMove: (nodeId, attemptedStrike, attemptedValue, _isDragging, baseNodes) =>
+        this.handleNodeMove(nodeId, attemptedStrike, attemptedValue, baseNodes),
       onCurveShift: (baseNodes, deltaValue) => this.handleCurveShift(baseNodes, deltaValue),
       onDragEnd: () => {
         // Keep any boundary block reason visible after release until next valid move or reset
       },
     });
 
+    this.renderMetadata();
+    this.syncUI(true);
+  }
+
+  public applyLoadedChain(liveChain: OptionChain): void {
+    if (this.hasManualEdit) {
+      this.pendingChain = liveChain;
+      return;
+    }
+    this.state.chain = liveChain;
+    this.state.contract = { ...liveChain.contract };
+    const raw = buildPresetNodes(this.state.chain, this.state.windowPct, this.state.preset);
+    const solved = solveInitialPreset(this.state.chain, raw, MAX_OPTION_LEGS);
+    this.state.nodes = solved.nodes;
+    this.state.fit = solved.fit;
+    this.state.blocked = false;
+    this.state.blockReason = null;
+    this.lastLegsSig = "";
+    this.lastSummarySig = "";
+    this.renderMetadata();
     this.syncUI(true);
   }
 
@@ -180,11 +202,14 @@ class PayoffBuilderApp {
   private handleNodeMove(
     nodeId: string,
     attemptedStrike: number,
-    attemptedValue: number
+    attemptedValue: number,
+    baseNodes?: ControlNode[]
   ): void {
+    this.hasManualEdit = true;
+    const sourceNodes = baseNodes && baseNodes.length > 0 ? baseNodes : this.state.nodes;
     const res = projectAchievableNodeMove(
       this.state.chain,
-      this.state.nodes,
+      sourceNodes,
       nodeId,
       attemptedStrike,
       attemptedValue,
@@ -194,6 +219,7 @@ class PayoffBuilderApp {
   }
 
   private handleCurveShift(baseNodes: ControlNode[], deltaValue: number): void {
+    this.hasManualEdit = true;
     const res = projectAchievableCurveShift(
       this.state.chain,
       baseNodes,
@@ -204,6 +230,15 @@ class PayoffBuilderApp {
   }
 
   private applyPreset(preset: PresetId): void {
+    this.hasManualEdit = false;
+    if (this.pendingChain) {
+      this.state.chain = this.pendingChain;
+      this.state.contract = { ...this.pendingChain.contract };
+      this.pendingChain = null;
+      this.lastLegsSig = "";
+      this.lastSummarySig = "";
+      this.renderMetadata();
+    }
     this.state.preset = preset;
     const raw = buildPresetNodes(this.state.chain, this.state.windowPct, preset);
     const solved = solveInitialPreset(this.state.chain, raw, MAX_OPTION_LEGS);
@@ -218,6 +253,24 @@ class PayoffBuilderApp {
     this.syncUI(true);
   }
 
+  private renderMetadata(): void {
+    const { contract, chain, windowPct } = this.state;
+    const spotFmt = Math.round(chain.spot).toLocaleString("en-IN");
+    const winPct = Math.round(windowPct * 100);
+    const sourceBadge = chain.is_synthetic ? "Synthetic" : "NSE Snapshot";
+
+    const topMeta = this.root.querySelector<HTMLElement>("#topbar-meta");
+    if (topMeta) {
+      topMeta.innerHTML = `${contract.display_name} · Spot <strong>${spotFmt}</strong> · ±${winPct}% · Lot <strong>${contract.lot_size}</strong> · ${sourceBadge}`;
+    }
+
+    const honestNote = this.root.querySelector<HTMLElement>("#honest-note");
+    if (honestNote) {
+      const cleanSource = (chain.source_note || "Synthetic NIFTY 50 chain").replace(/\.+$/, "");
+      honestNote.textContent = `Margin not computed. ${cleanSource}. Analysis only, not advice or an order.`;
+    }
+  }
+
   private renderShell(): void {
     const { contract, chain, windowPct, preset } = this.state;
     const spotFmt = Math.round(chain.spot).toLocaleString("en-IN");
@@ -228,7 +281,9 @@ class PayoffBuilderApp {
         <div class="topbar-inner">
           <h1 class="brand-title">Payoff Builder</h1>
           <p class="topbar-meta" id="topbar-meta">
-            ${contract.display_name} · Spot <strong>${spotFmt}</strong> · ±${winPct}% · Lot <strong>${contract.lot_size}</strong> · Synthetic
+            ${contract.display_name} · Spot <strong>${spotFmt}</strong> · ±${winPct}% · Lot <strong>${contract.lot_size}</strong> · ${
+              chain.is_synthetic ? "Synthetic" : "NSE Snapshot"
+            }
           </p>
         </div>
       </header>
@@ -290,7 +345,7 @@ class PayoffBuilderApp {
 
             <div class="legs-bottom">
               <div class="summary-grid" id="summary-mount"></div>
-              <p class="honest-note">
+              <p class="honest-note" id="honest-note">
                 Margin not computed. Synthetic NIFTY 50 chain (analysis only, not advice or an order).
               </p>
             </div>
@@ -493,7 +548,27 @@ class PayoffBuilderApp {
   }
 }
 
+async function bootstrap(root: HTMLElement): Promise<void> {
+  const fallbackContract: ContractConfig = { ...DEFAULT_APP_CONFIG.contract };
+  const livePromise = loadLiveChain(fallbackContract);
+  const fastChain = await Promise.race<OptionChain | null>([
+    livePromise,
+    new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 250)),
+  ]);
+
+  if (fastChain) {
+    new PayoffBuilderApp(root, fastChain);
+    return;
+  }
+
+  const app = new PayoffBuilderApp(root, generateSyntheticChain(fallbackContract));
+  const lateChain = await livePromise;
+  if (!lateChain.is_synthetic) {
+    app.applyLoadedChain(lateChain);
+  }
+}
+
 const mount = document.getElementById("app");
 if (mount) {
-  new PayoffBuilderApp(mount);
+  void bootstrap(mount);
 }

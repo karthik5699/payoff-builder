@@ -1,6 +1,12 @@
 export type OptionType = "call" | "put";
 export type DrawMode = "net_pnl" | "gross_payoff";
 export type QuoteSide = "ask" | "bid";
+export type ChainDataMode =
+  | "live_quotes"
+  | "delayed_quotes"
+  | "nse_snapshot"
+  | "modelled_spot_vix"
+  | "synthetic";
 
 export interface ContractConfig {
   symbol: string;
@@ -66,6 +72,9 @@ export interface OptionChain {
   quotes: OptionQuote[];
   is_synthetic: boolean;
   source_note: string;
+  schema_version?: string;
+  updated_at?: string;
+  data_mode?: ChainDataMode | string;
 }
 
 export interface ControlNode {

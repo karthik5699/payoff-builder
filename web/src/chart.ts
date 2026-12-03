@@ -1,3 +1,4 @@
+import { evaluateGrossAtSpot } from "./engine/payoff";
 import type { ControlNode, FitResponse, OptionChain } from "./engine/types";
 import { snapToStrike } from "./presets";
 
@@ -14,7 +15,8 @@ export interface ChartCallbacks {
     nodeId: string,
     attemptedStrike: number,
     attemptedValue: number,
-    isDragging: boolean
+    isDragging: boolean,
+    baseNodes?: ControlNode[]
   ) => void;
   onCurveShift: (
     baseNodes: ControlNode[],
@@ -79,6 +81,8 @@ export class PayoffChart {
   private draggingNodeId: string | null = null;
   private draggingCurve = false;
   private dragStartClientY = 0;
+  private dragStartYRange = 55_000;
+  private dragNodeBaseNodes: ControlNode[] = [];
   private dragCurveBaseNodes: ControlNode[] = [];
   private dragPointerSvg: { x: number; y: number } | null = null;
   private lastAttemptKey: string | null = null;
@@ -143,22 +147,63 @@ export class PayoffChart {
   }
 
   public resetYDomain(state: ChartState): void {
-    const vals: number[] = [0, ...state.nodes.map((n) => n.value)];
-    if (state.fit?.fitted_values) vals.push(...state.fit.fitted_values);
+    const analyticalPts = this.buildAnalyticalCurve(state);
+    const vals: number[] = [
+      0,
+      ...state.nodes.map((n) => n.value),
+      ...analyticalPts.map((p) => p.y),
+    ];
     const minV = Math.min(...vals);
     const maxV = Math.max(...vals);
     const span = Math.max(maxV - minV, 22_000);
-    const margin = Math.max(span * 0.42, 8_000);
-    const lo = Math.min(minV - margin, -12_000);
-    const hi = Math.max(maxV + margin, 14_000);
+    const botMargin = Math.max(span * 0.42, 14_000);
+    const topMargin = Math.max(span * 0.42, 26_000);
+    const lo = Math.min(minV - botMargin, -12_000);
+    const hi = Math.max(maxV + topMargin, 20_000);
     const step = niceStep(hi - lo, 6);
     this.yDomain = [Math.floor(lo / step) * step, Math.ceil(hi / step) * step];
+  }
+
+  private expandYDomainOutward(state: ChartState): void {
+    const analyticalPts = this.buildAnalyticalCurve(state);
+    const vals: number[] = [
+      ...state.nodes.map((n) => n.value),
+      ...analyticalPts.map((p) => p.y),
+    ];
+    if (vals.length === 0) return;
+    const minV = Math.min(...vals);
+    const maxV = Math.max(...vals);
+    let [yMin, yMax] = this.yDomain;
+    const span = Math.max(yMax - yMin, 20_000);
+    const edgePad = span * 0.04;
+    const step = niceStep(span, 6);
+    let changed = false;
+
+    if (maxV > yMax - edgePad) {
+      const nextMax = Math.ceil((maxV + Math.max(span * 0.1, 4_000)) / step) * step;
+      if (nextMax > yMax) {
+        yMax = nextMax;
+        changed = true;
+      }
+    }
+    if (minV < yMin + edgePad) {
+      const nextMin = Math.floor((minV - Math.max(span * 0.1, 4_000)) / step) * step;
+      if (nextMin < yMin) {
+        yMin = nextMin;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.yDomain = [yMin, yMax];
+    }
   }
 
   public update(state: ChartState, autoScaleY = false): void {
     this.state = state;
     if (autoScaleY && !this.draggingNodeId && !this.draggingCurve) {
       this.resetYDomain(state);
+    } else {
+      this.expandYDomainOutward(state);
     }
     this.render();
   }
@@ -231,13 +276,91 @@ export class PayoffChart {
     return ys[ys.length - 1];
   }
 
-  private getCurveValueAt(strike: number, fallback: number): number {
-    if (!this.state) return fallback;
-    const fit = this.state.fit;
+  private evalExactNetPnl(state: ChartState, strike: number, fallback: number): number {
+    const fit = state.fit;
+    if (fit && fit.feasible && fit.analysis) {
+      return (
+        evaluateGrossAtSpot(
+          fit.legs,
+          fit.analysis.cash_offset,
+          strike,
+          fit.analysis.lot_size
+        ) - fit.analysis.cost.total_entry_cost
+      );
+    }
     if (fit?.fitted_values && fit.spot_grid.length >= 2) {
       return this.samplePiecewise(fit.spot_grid, fit.fitted_values, strike);
     }
     return fallback;
+  }
+
+  private getCurveValueAt(strike: number, fallback: number): number {
+    if (!this.state) return fallback;
+    return this.evalExactNetPnl(this.state, strike, fallback);
+  }
+
+  /**
+   * Builds the exact minimal analytical piecewise-linear vertices inside [d0, d1]:
+   * window boundaries + true option-strike kinks + exact ₹0 break-even crossings.
+   * Guarantees crisp straight segments with zero curved sampling or chamfered kinks.
+   */
+  private buildAnalyticalCurve(state: ChartState): Array<{ x: number; y: number }> {
+    const sorted = [...state.nodes].sort((a, b) => a.strike - b.strike);
+    if (sorted.length < 2) {
+      return sorted.map((n) => ({ x: n.strike, y: n.value }));
+    }
+    const d0 = sorted[0].strike;
+    const d1 = sorted[sorted.length - 1].strike;
+    const fit = state.fit;
+
+    let rawPts: Array<{ x: number; y: number }>;
+    if (fit && fit.feasible && fit.analysis) {
+      const xs: number[] = [d0, d1];
+      for (const k of fit.analysis.kinks) {
+        if (k.strike > d0 + 1e-6 && k.strike < d1 - 1e-6) {
+          xs.push(k.strike);
+        }
+      }
+      for (const be of fit.analysis.break_evens) {
+        if (be > d0 + 1e-6 && be < d1 - 1e-6) {
+          xs.push(be);
+        }
+      }
+      xs.sort((a, b) => a - b);
+
+      const uniqXs: number[] = [];
+      for (const x of xs) {
+        if (uniqXs.length === 0 || x - uniqXs[uniqXs.length - 1] > 1e-5) {
+          uniqXs.push(x);
+        }
+      }
+
+      rawPts = uniqXs.map((x) => {
+        const y = this.evalExactNetPnl(state, x, 0);
+        return { x, y: Math.abs(y) < 1e-5 ? 0 : y };
+      });
+    } else if (fit?.fitted_values && fit.spot_grid.length >= 2) {
+      rawPts = fit.spot_grid.map((x, i) => ({ x, y: fit.fitted_values![i] }));
+    } else {
+      rawPts = sorted.map((n) => ({ x: n.strike, y: n.value }));
+    }
+
+    // Guarantee exact ₹0 vertices on every sign-crossing segment
+    const pts: Array<{ x: number; y: number }> = [];
+    for (let i = 0; i < rawPts.length; i++) {
+      const curr = rawPts[i];
+      if (pts.length > 0) {
+        const prev = pts[pts.length - 1];
+        if ((prev.y < -1e-5 && curr.y > 1e-5) || (prev.y > 1e-5 && curr.y < -1e-5)) {
+          const xZero = prev.x - (prev.y * (curr.x - prev.x)) / (curr.y - prev.y);
+          if (xZero > prev.x + 1e-5 && xZero < curr.x - 1e-5) {
+            pts.push({ x: xZero, y: 0 });
+          }
+        }
+      }
+      pts.push(curr);
+    }
+    return pts;
   }
 
   private bindPointerEvents(): void {
@@ -282,7 +405,9 @@ export class PayoffChart {
     this.tooltip.hidden = true;
 
     if (this.draggingNodeId) {
-      const sorted = [...this.state.nodes].sort((a, b) => a.strike - b.strike);
+      const baseList =
+        this.dragNodeBaseNodes.length > 0 ? this.dragNodeBaseNodes : this.state.nodes;
+      const sorted = [...baseList].sort((a, b) => a.strike - b.strike);
       const idx = sorted.findIndex((n) => n.id === this.draggingNodeId);
       if (idx < 0) return;
 
@@ -306,7 +431,13 @@ export class PayoffChart {
       const attemptKey = `${this.draggingNodeId}:${attemptedStrike}:${attemptedValue}`;
       if (attemptKey !== this.lastAttemptKey) {
         this.lastAttemptKey = attemptKey;
-        this.callbacks.onNodeMove(this.draggingNodeId, attemptedStrike, attemptedValue, true);
+        this.callbacks.onNodeMove(
+          this.draggingNodeId,
+          attemptedStrike,
+          attemptedValue,
+          true,
+          this.dragNodeBaseNodes
+        );
       } else if (this.state.blocked) {
         this.renderGhostLayer();
       }
@@ -315,9 +446,8 @@ export class PayoffChart {
 
     if (this.draggingCurve) {
       const { y0, y1 } = this.plotBounds();
-      const [yMin, yMax] = this.yDomain;
       const dyPx = this.dragStartClientY - e.clientY;
-      const dyVal = (dyPx / Math.max(y1 - y0, 1)) * (yMax - yMin);
+      const dyVal = (dyPx / Math.max(y1 - y0, 1)) * this.dragStartYRange;
       const snapY = e.shiftKey ? 50 : 250;
       const snappedDy = Math.round(dyVal / snapY) * snapY;
 
@@ -335,6 +465,7 @@ export class PayoffChart {
     this.draggingNodeId = null;
     this.draggingCurve = false;
     this.dragPointerSvg = null;
+    this.dragNodeBaseNodes = [];
     this.dragCurveBaseNodes = [];
     this.lastAttemptKey = null;
     this.lastShiftDelta = null;
@@ -543,23 +674,11 @@ export class PayoffChart {
       this.svg.setAttribute("height", String(this.height));
       this.svg.innerHTML = "";
 
-    // Defs: clip paths, subtle vertical profit/loss gradients, crisp handle/pill shadows
+    // Defs: plot clip path, subtle vertical profit/loss gradients, crisp handle/pill shadows
     const defs = el("defs");
     const clipPlot = el("clipPath", { id: "clip-plot" });
     clipPlot.appendChild(el("rect", { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }));
     defs.appendChild(clipPlot);
-
-    const clipProfit = el("clipPath", { id: "clip-profit" });
-    clipProfit.appendChild(
-      el("rect", { x: x0, y: y0, width: x1 - x0, height: Math.max(0, yZeroPx - y0) })
-    );
-    defs.appendChild(clipProfit);
-
-    const clipLoss = el("clipPath", { id: "clip-loss" });
-    clipLoss.appendChild(
-      el("rect", { x: x0, y: yZeroPx, width: x1 - x0, height: Math.max(0, y1 - yZeroPx) })
-    );
-    defs.appendChild(clipLoss);
 
     const gradProfit = el("linearGradient", {
       id: "grad-profit",
@@ -752,15 +871,8 @@ export class PayoffChart {
       this.svg.appendChild(spotGroup);
     }
 
-    // Unified expiry payoff curve directly matching option legs
-    const curveXs =
-      fit?.fitted_values && fit.spot_grid.length >= 2
-        ? fit.spot_grid
-        : sorted.map((n) => n.strike);
-    const curveYs =
-      fit?.fitted_values && fit.spot_grid.length >= 2
-        ? fit.fitted_values
-        : sorted.map((n) => n.value);
+    // Unified exact analytical piecewise-linear expiry payoff curve
+    const analyticalPts = this.buildAnalyticalCurve(this.state);
 
     const nodeScreenCoords = sorted.map((node) => {
       const val = this.getCurveValueAt(node.strike, node.value);
@@ -772,56 +884,74 @@ export class PayoffChart {
       };
     });
 
-    if (curveXs.length >= 2) {
-      const pts = curveXs.map((s, i) => [this.xToPx(s), this.yToPx(curveYs[i])]);
-      const lineD = pts
-        .map(([px, py], i) => `${i === 0 ? "M" : "L"}${px.toFixed(1)},${py.toFixed(1)}`)
+    if (analyticalPts.length >= 2) {
+      const screenPts = analyticalPts.map((p) => ({
+        x: this.xToPx(p.x),
+        y: this.yToPx(p.y),
+        val: p.y,
+      }));
+      const fullLineD = screenPts
+        .map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(2)},${p.y.toFixed(2)}`)
         .join(" ");
-      const areaD = `${lineD} L${pts[pts.length - 1][0].toFixed(1)},${yZeroPx.toFixed(
-        1
-      )} L${pts[0][0].toFixed(1)},${yZeroPx.toFixed(1)} Z`;
+
+      // Split into contiguous >= 0 (profit) and <= 0 (loss) runs at exact ₹0 crossings
+      const runs: Array<{ isProfit: boolean; pts: Array<{ x: number; y: number; val: number }> }> = [];
+      for (let i = 0; i < screenPts.length - 1; i++) {
+        const a = screenPts[i];
+        const b = screenPts[i + 1];
+        const segIsProfit = a.val + b.val >= -1e-5;
+        const lastRun = runs[runs.length - 1];
+        if (lastRun && lastRun.isProfit === segIsProfit) {
+          lastRun.pts.push(b);
+        } else {
+          runs.push({ isProfit: segIsProfit, pts: [a, b] });
+        }
+      }
 
       const payoffGroup = el("g", { class: "payoff-layer" });
-      payoffGroup.appendChild(
-        el("path", {
-          d: areaD,
-          fill: "url(#grad-profit)",
-          "clip-path": "url(#clip-profit)",
-        })
-      );
-      payoffGroup.appendChild(
-        el("path", {
-          d: areaD,
-          fill: "url(#grad-loss)",
-          "clip-path": "url(#clip-loss)",
-        })
-      );
-      payoffGroup.appendChild(
-        el("path", {
-          d: lineD,
-          fill: "none",
-          stroke: "#047857",
-          "stroke-width": 2.75,
-          "stroke-linejoin": "round",
-          "stroke-linecap": "round",
-          "clip-path": "url(#clip-profit)",
-        })
-      );
-      payoffGroup.appendChild(
-        el("path", {
-          d: lineD,
-          fill: "none",
-          stroke: "#BE123C",
-          "stroke-width": 2.75,
-          "stroke-linejoin": "round",
-          "stroke-linecap": "round",
-          "clip-path": "url(#clip-loss)",
-        })
-      );
+
+      // Render exact analytical profit/loss area polygons first, then crisp mitered straight strokes
+      for (const run of runs) {
+        const hasArea = run.pts.some((p) => Math.abs(p.val) > 1e-5);
+        if (!hasArea) continue;
+        const runLineD = run.pts
+          .map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(2)},${p.y.toFixed(2)}`)
+          .join(" ");
+        const first = run.pts[0];
+        const last = run.pts[run.pts.length - 1];
+        const runAreaD = `${runLineD} L${last.x.toFixed(2)},${yZeroPx.toFixed(2)} L${first.x.toFixed(
+          2
+        )},${yZeroPx.toFixed(2)} Z`;
+        payoffGroup.appendChild(
+          el("path", {
+            d: runAreaD,
+            fill: run.isProfit ? "url(#grad-profit)" : "url(#grad-loss)",
+            "clip-path": "url(#clip-plot)",
+          })
+        );
+      }
+
+      for (const run of runs) {
+        const runLineD = run.pts
+          .map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(2)},${p.y.toFixed(2)}`)
+          .join(" ");
+        payoffGroup.appendChild(
+          el("path", {
+            d: runLineD,
+            fill: "none",
+            stroke: run.isProfit ? "#047857" : "#BE123C",
+            "stroke-width": 2.75,
+            "stroke-linejoin": "miter",
+            "stroke-miterlimit": 4,
+            "stroke-linecap": "butt",
+            "clip-path": "url(#clip-plot)",
+          })
+        );
+      }
 
       // Wide invisible curve body hit target for vertical shift drag
       const curveHit = el("path", {
-        d: lineD,
+        d: fullLineD,
         fill: "none",
         stroke: "transparent",
         "stroke-width": 20,
@@ -834,6 +964,7 @@ export class PayoffChart {
         this.refreshSvgRect();
         this.draggingCurve = true;
         this.dragStartClientY = e.clientY;
+        this.dragStartYRange = Math.max(this.yDomain[1] - this.yDomain[0], 1);
         this.dragCurveBaseNodes = [...this.state.nodes]
           .sort((a, b) => a.strike - b.strike)
           .map((n) => ({ ...n }));
@@ -850,14 +981,14 @@ export class PayoffChart {
       payoffGroup.appendChild(curveHit);
 
       // Break-even markers on ₹0 placed in the open quadrant clear of curve slope & nodes
-      if (fit?.analysis?.break_evens && fit.fitted_values) {
+      if (fit?.analysis?.break_evens) {
         const beInWindow = fit.analysis.break_evens.filter((be) => be >= d0 && be <= d1);
         const placedBoxes: Array<{ x0: number; x1: number; y: number }> = [];
 
         for (const be of beInWindow) {
           const bx = this.xToPx(be);
           const eps = Math.max((d1 - d0) * 0.01, 1);
-          const valRight = this.samplePiecewise(fit.spot_grid, fit.fitted_values, be + eps);
+          const valRight = this.getCurveValueAt(be + eps, 0);
           const rising = valRight >= 0;
           const labelText = `BE ${Math.round(be).toLocaleString("en-IN")}`;
           const labelW = labelText.length * 7.4;
@@ -1082,11 +1213,14 @@ export class PayoffChart {
       );
 
       g.addEventListener("pointerdown", (e: PointerEvent) => {
-        if (e.button !== 0) return;
+        if (!this.state || e.button !== 0) return;
         e.preventDefault();
         e.stopPropagation();
         this.refreshSvgRect();
         this.draggingNodeId = node.id;
+        this.dragNodeBaseNodes = [...this.state.nodes]
+          .sort((a, b) => a.strike - b.strike)
+          .map((n) => ({ ...n }));
         this.dragPointerSvg = this.clientToSvg(e.clientX, e.clientY);
         this.lastAttemptKey = null;
         this.clearHover();

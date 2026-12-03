@@ -25,6 +25,26 @@ interface ColumnSpec {
   pnlVertexCol: number[];
 }
 
+function normalizeStrike(strike: number): number {
+  return Number(strike.toFixed(6));
+}
+
+function isValidBuyQuote(bid: number, ask: number): boolean {
+  return (
+    Number.isFinite(ask) &&
+    ask > 0 &&
+    (!Number.isFinite(bid) || (bid >= 0 && bid <= ask + 1e-6))
+  );
+}
+
+function isValidSellQuote(bid: number, ask: number): boolean {
+  return (
+    Number.isFinite(bid) &&
+    bid > 0 &&
+    (!Number.isFinite(ask) || (ask > 0 && bid <= ask + 1e-6))
+  );
+}
+
 function buildWeights(spotGrid: number[], spotCenter: number): number[] {
   const m = spotGrid.length;
   const span = Math.max(spotGrid[m - 1] - spotGrid[0], 1);
@@ -86,81 +106,94 @@ function buildColumns(
   );
   const quotes = candidates.length > 0 ? candidates : chain.quotes;
 
-  const vertices = [0, ...quotes.map((q) => q.strike)];
+  const vertices = [0, ...quotes.map((q) => normalizeStrike(q.strike))];
   const cols: ColumnSpec[] = [];
 
   for (const q of quotes) {
-    const callOk = q.strike >= chain.forward - bandHalf - 1e-6;
-    const putOk = q.strike <= chain.forward + bandHalf + 1e-6;
+    const strike = normalizeStrike(q.strike);
+    const callOk = strike >= chain.forward - bandHalf - 1e-6;
+    const putOk = strike <= chain.forward + bandHalf + 1e-6;
 
     if (callOk) {
-      const intrGrid = evalGrid.map((s) => Math.max(s - q.strike, 0));
-      const intrVert = vertices.map((s) => Math.max(s - q.strike, 0));
-      const buyCost = lot * q.call_ask;
-      cols.push({
-        groupId: `call:${q.strike}`,
-        instrument: "call",
-        side: "BUY",
-        strike: q.strike,
-        price: q.call_ask,
-        quoteSide: "ask",
-        costPerLot: buyCost,
-        rightTailDelta: 1,
-        targetCol: intrGrid.map((v) => lot * v - (req.mode === "net_pnl" ? buyCost : 0)),
-        pnlVertexCol: intrVert.map((v) => lot * v - buyCost),
-      });
-      if (req.allow_short_options) {
-        const sellCost = -lot * q.call_bid;
-        cols.push({
-          groupId: `call:${q.strike}`,
-          instrument: "call",
-          side: "SELL",
-          strike: q.strike,
-          price: q.call_bid,
-          quoteSide: "bid",
-          costPerLot: sellCost,
-          rightTailDelta: -1,
-          targetCol: intrGrid.map((v) => -lot * v - (req.mode === "net_pnl" ? sellCost : 0)),
-          pnlVertexCol: intrVert.map((v) => -lot * v - sellCost),
-        });
+      const canBuy = isValidBuyQuote(q.call_bid, q.call_ask);
+      const canSell = req.allow_short_options && isValidSellQuote(q.call_bid, q.call_ask);
+      if (canBuy || canSell) {
+        const intrGrid = evalGrid.map((s) => Math.max(s - strike, 0));
+        const intrVert = vertices.map((s) => Math.max(s - strike, 0));
+        if (canBuy) {
+          const buyCost = lot * q.call_ask;
+          cols.push({
+            groupId: `call:${strike}`,
+            instrument: "call",
+            side: "BUY",
+            strike,
+            price: q.call_ask,
+            quoteSide: "ask",
+            costPerLot: buyCost,
+            rightTailDelta: 1,
+            targetCol: intrGrid.map((v) => lot * v - (req.mode === "net_pnl" ? buyCost : 0)),
+            pnlVertexCol: intrVert.map((v) => lot * v - buyCost),
+          });
+        }
+        if (canSell) {
+          const sellCost = -lot * q.call_bid;
+          cols.push({
+            groupId: `call:${strike}`,
+            instrument: "call",
+            side: "SELL",
+            strike,
+            price: q.call_bid,
+            quoteSide: "bid",
+            costPerLot: sellCost,
+            rightTailDelta: -1,
+            targetCol: intrGrid.map((v) => -lot * v - (req.mode === "net_pnl" ? sellCost : 0)),
+            pnlVertexCol: intrVert.map((v) => -lot * v - sellCost),
+          });
+        }
       }
     }
 
     if (putOk) {
-      const intrGrid = evalGrid.map((s) => Math.max(q.strike - s, 0));
-      const intrVert = vertices.map((s) => Math.max(q.strike - s, 0));
-      const buyCost = lot * q.put_ask;
-      cols.push({
-        groupId: `put:${q.strike}`,
-        instrument: "put",
-        side: "BUY",
-        strike: q.strike,
-        price: q.put_ask,
-        quoteSide: "ask",
-        costPerLot: buyCost,
-        rightTailDelta: 0,
-        targetCol: intrGrid.map((v) => lot * v - (req.mode === "net_pnl" ? buyCost : 0)),
-        pnlVertexCol: intrVert.map((v) => lot * v - buyCost),
-      });
-      if (req.allow_short_options) {
-        const sellCost = -lot * q.put_bid;
-        cols.push({
-          groupId: `put:${q.strike}`,
-          instrument: "put",
-          side: "SELL",
-          strike: q.strike,
-          price: q.put_bid,
-          quoteSide: "bid",
-          costPerLot: sellCost,
-          rightTailDelta: 0,
-          targetCol: intrGrid.map((v) => -lot * v - (req.mode === "net_pnl" ? sellCost : 0)),
-          pnlVertexCol: intrVert.map((v) => -lot * v - sellCost),
-        });
+      const canBuy = isValidBuyQuote(q.put_bid, q.put_ask);
+      const canSell = req.allow_short_options && isValidSellQuote(q.put_bid, q.put_ask);
+      if (canBuy || canSell) {
+        const intrGrid = evalGrid.map((s) => Math.max(strike - s, 0));
+        const intrVert = vertices.map((s) => Math.max(strike - s, 0));
+        if (canBuy) {
+          const buyCost = lot * q.put_ask;
+          cols.push({
+            groupId: `put:${strike}`,
+            instrument: "put",
+            side: "BUY",
+            strike,
+            price: q.put_ask,
+            quoteSide: "ask",
+            costPerLot: buyCost,
+            rightTailDelta: 0,
+            targetCol: intrGrid.map((v) => lot * v - (req.mode === "net_pnl" ? buyCost : 0)),
+            pnlVertexCol: intrVert.map((v) => lot * v - buyCost),
+          });
+        }
+        if (canSell) {
+          const sellCost = -lot * q.put_bid;
+          cols.push({
+            groupId: `put:${strike}`,
+            instrument: "put",
+            side: "SELL",
+            strike,
+            price: q.put_bid,
+            quoteSide: "bid",
+            costPerLot: sellCost,
+            rightTailDelta: 0,
+            targetCol: intrGrid.map((v) => -lot * v - (req.mode === "net_pnl" ? sellCost : 0)),
+            pnlVertexCol: intrVert.map((v) => -lot * v - sellCost),
+          });
+        }
       }
     }
   }
 
-  if (req.allow_linear_leg) {
+  if (req.allow_linear_leg && isValidBuyQuote(chain.futures_bid, chain.futures_ask)) {
     cols.push({
       groupId: "linear",
       instrument: "linear",
@@ -173,18 +206,20 @@ function buildColumns(
       targetCol: evalGrid.map((s) => lot * (s - chain.futures_ask)),
       pnlVertexCol: vertices.map((s) => lot * (s - chain.futures_ask)),
     });
-    cols.push({
-      groupId: "linear",
-      instrument: "linear",
-      side: "SELL",
-      strike: chain.futures_bid,
-      price: chain.futures_bid,
-      quoteSide: "bid",
-      costPerLot: 0,
-      rightTailDelta: -1,
-      targetCol: evalGrid.map((s) => -lot * (s - chain.futures_bid)),
-      pnlVertexCol: vertices.map((s) => -lot * (s - chain.futures_bid)),
-    });
+    if (isValidSellQuote(chain.futures_bid, chain.futures_ask)) {
+      cols.push({
+        groupId: "linear",
+        instrument: "linear",
+        side: "SELL",
+        strike: chain.futures_bid,
+        price: chain.futures_bid,
+        quoteSide: "bid",
+        costPerLot: 0,
+        rightTailDelta: -1,
+        targetCol: evalGrid.map((s) => -lot * (s - chain.futures_bid)),
+        pnlVertexCol: vertices.map((s) => -lot * (s - chain.futures_bid)),
+      });
+    }
   }
 
   return { cols, vertices };
@@ -758,8 +793,6 @@ export function fitWithHighsWasm(
  * ========================================================================== */
 
 const DEFAULT_MAX_LEGS = 6;
-const PARSIMONY_PER_LEG = 210;
-const PARSIMONY_PER_LOT = 55;
 
 interface FastCol {
   idx: number;
@@ -783,9 +816,15 @@ interface FlatCompoundMoves {
 }
 
 interface FastEvalProblem {
+  strikeStep: number;
+  legPenalty: number;
+  lotPenalty: number;
+  crowdStep1Penalty: number;
+  crowdStep2Penalty: number;
   evalGrid: Float64Array;
   evalTarget: Float64Array;
   evalWeights: Float64Array;
+  baseWeightPts: Float64Array;
   nodeGridIdx: Int32Array;
   outsideStartLeft: number;
   outsideStartRight: number;
@@ -846,6 +885,29 @@ function nearestStrikeIn(sortedStrikes: number[], target: number): number | null
   return best;
 }
 
+function computeAdaptivePenalties(sortedNodes: ControlNode[]): {
+  legPenalty: number;
+  lotPenalty: number;
+  crowdStep1Penalty: number;
+  crowdStep2Penalty: number;
+} {
+  let minV = Number.POSITIVE_INFINITY;
+  let maxV = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < sortedNodes.length; i++) {
+    const v = sortedNodes[i].value;
+    if (v < minV) minV = v;
+    if (v > maxV) maxV = v;
+  }
+  const range = Math.max(maxV - minV, 0);
+  // Scale-aware parsimony + anti-staircase crowding regularization keeps strategies crisp & straight-lined
+  return {
+    legPenalty: Math.max(240, Math.min(680, 0.013 * range)),
+    lotPenalty: Math.max(55, Math.min(140, 0.0028 * range)),
+    crowdStep1Penalty: Math.max(450, Math.min(1200, 0.018 * range)),
+    crowdStep2Penalty: Math.max(200, Math.min(520, 0.008 * range)),
+  };
+}
+
 function fillTargetsForSortedNodes(
   sortedNodes: ControlNode[],
   evalGrid: Float64Array,
@@ -903,22 +965,23 @@ function buildCompoundMovesFlat(
   const fourArr: number[] = [];
 
   const step = chain.contract.strike_step;
-  const coarseStep = step * 3; // 150-pt coarse vertical spreads; polish slides to exact 50-pt strikes
-  const nodeStrikeSet = new Set<number>(sortedNodes.map((n) => n.strike));
+  const coarseStep = step * 3;
+  const maxSpreadWidth = 22 * step;
+  const nodeStrikeSet = new Set<number>(sortedNodes.map((n) => normalizeStrike(n.strike)));
 
   const coarseCalls = callStrikes.filter(
     (k, idx) =>
       idx <= 1 ||
       idx >= callStrikes.length - 2 ||
       nodeStrikeSet.has(k) ||
-      Math.round(k / coarseStep) * coarseStep === k
+      Math.abs(Math.round(k / coarseStep) * coarseStep - k) < 1e-6
   );
   const coarsePuts = putStrikes.filter(
     (k, idx) =>
       idx <= 1 ||
       idx >= putStrikes.length - 2 ||
       nodeStrikeSet.has(k) ||
-      Math.round(k / coarseStep) * coarseStep === k
+      Math.abs(Math.round(k / coarseStep) * coarseStep - k) < 1e-6
   );
 
   // 1) Vertical call spreads (bull & bear)
@@ -926,15 +989,13 @@ function buildCompoundMovesFlat(
     const k1 = coarseCalls[i];
     const b1 = callBuyByStrike.get(k1);
     const s1 = callSellByStrike.get(k1);
-    if (b1 === undefined || s1 === undefined) continue;
     for (let j = i + 1; j < coarseCalls.length; j++) {
       const k2 = coarseCalls[j];
-      if (k2 - k1 > 1000) break;
+      if (k2 - k1 > maxSpreadWidth + 1e-6) break;
       const b2 = callBuyByStrike.get(k2);
       const s2 = callSellByStrike.get(k2);
-      if (b2 === undefined || s2 === undefined) continue;
-      twoArr.push(b1, 1, s2, 1);
-      twoArr.push(s1, 1, b2, 1);
+      if (b1 !== undefined && s2 !== undefined) twoArr.push(b1, 1, s2, 1);
+      if (s1 !== undefined && b2 !== undefined) twoArr.push(s1, 1, b2, 1);
     }
   }
 
@@ -943,21 +1004,20 @@ function buildCompoundMovesFlat(
     const k1 = coarsePuts[i];
     const b1 = putBuyByStrike.get(k1);
     const s1 = putSellByStrike.get(k1);
-    if (b1 === undefined || s1 === undefined) continue;
     for (let j = i + 1; j < coarsePuts.length; j++) {
       const k2 = coarsePuts[j];
-      if (k2 - k1 > 1000) break;
+      if (k2 - k1 > maxSpreadWidth + 1e-6) break;
       const b2 = putBuyByStrike.get(k2);
       const s2 = putSellByStrike.get(k2);
-      if (b2 === undefined || s2 === undefined) continue;
-      twoArr.push(s1, 1, b2, 1);
-      twoArr.push(b1, 1, s2, 1);
+      if (s1 !== undefined && b2 !== undefined) twoArr.push(s1, 1, b2, 1);
+      if (b1 !== undefined && s2 !== undefined) twoArr.push(b1, 1, s2, 1);
     }
   }
 
-  // 3) Straddles & Strangles around spot
+  // 3) Straddles & Strangles around spot (expressed as multiples of strike_step)
   const spotStrike = snapToStrike(chain.spot, step);
-  for (const off of [0, 200, 400, 600, 800]) {
+  for (const mult of [0, 4, 8, 12, 16]) {
+    const off = mult * step;
     const kp = nearestStrikeIn(putStrikes, spotStrike - off);
     const kc = nearestStrikeIn(callStrikes, spotStrike + off);
     if (kp !== null && kc !== null) {
@@ -976,9 +1036,10 @@ function buildCompoundMovesFlat(
     centers.add(snapToStrike(sortedNodes[i].strike, step));
   }
   for (const center of centers) {
-    for (const w of [150, 200, 300, 400]) {
-      const kL = center - w;
-      const kR = center + w;
+    for (const wMult of [3, 4, 6, 8]) {
+      const w = wMult * step;
+      const kL = normalizeStrike(center - w);
+      const kR = normalizeStrike(center + w);
 
       const cBL = callBuyByStrike.get(kL);
       const cSL = callSellByStrike.get(kL);
@@ -1022,6 +1083,36 @@ function buildCompoundMovesFlat(
   };
 }
 
+function normalizeEvalWeights(
+  baseWeightPts: Float64Array,
+  evalWeights: Float64Array,
+  outsideStartLeft: number,
+  outsideStartRight: number,
+  effLeftSlope: number,
+  effRightSlope: number
+): void {
+  const m = baseWeightPts.length;
+  // Flat boundaries get strong 3-point guards (4/12/24*step) to block off-screen short/long cheating;
+  // sloped boundaries get gentle near guards so integer-lot quantization isn't penalized 1,200 pts off-screen.
+  const leftFlat = Math.abs(effLeftSlope) < 1e-3;
+  const rightFlat = Math.abs(effRightSlope) < 1e-3;
+
+  let wSum = 0;
+  for (let j = 0; j < m; j++) {
+    let w = baseWeightPts[j];
+    if (j === outsideStartLeft) w = leftFlat ? 1.4 : 0.25;
+    else if (j === outsideStartLeft + 1) w = leftFlat ? 1.0 : 0.5;
+    else if (j === outsideStartLeft + 2) w = leftFlat ? 0.7 : 0.5;
+    else if (j === outsideStartRight) w = rightFlat ? 0.7 : 0.5;
+    else if (j === outsideStartRight + 1) w = rightFlat ? 1.0 : 0.5;
+    else if (j === outsideStartRight + 2) w = rightFlat ? 1.4 : 0.25;
+    evalWeights[j] = w;
+    wSum += w;
+  }
+  const inv = wSum > 0 ? 1 / wSum : 1;
+  for (let j = 0; j < m; j++) evalWeights[j] *= inv;
+}
+
 function buildFastProblem(
   chain: OptionChain,
   sortedNodes: ControlNode[],
@@ -1037,12 +1128,13 @@ function buildFastProblem(
   const gridPts: number[] = [];
   const weightPts: number[] = [];
 
-  // 2 left outside guard points
-  const leftFar = Math.max(0, sMin - 10 * step);
+  // 3 left outside guard points (blocks off-screen short-put / long-put premium cheating on real DTE chains)
+  const leftFar = Math.max(0, sMin - 24 * step);
+  const leftMid = Math.max(0, sMin - 12 * step);
   const leftNear = Math.max(0, sMin - 4 * step);
   const outsideStartLeft = 0;
-  gridPts.push(leftFar, leftNear);
-  weightPts.push(0.35, 0.45);
+  gridPts.push(leftFar, leftMid, leftNear);
+  weightPts.push(1.6, 1.2, 0.8);
 
   const nodeGridIdx = new Int32Array(n);
   const sigma = Math.max(0.32 * span, step);
@@ -1082,10 +1174,10 @@ function buildFastProblem(
     }
   }
 
-  // 2 right outside guard points
+  // 3 right outside guard points
   const outsideStartRight = gridPts.length;
-  gridPts.push(sMax + 4 * step, sMax + 10 * step);
-  weightPts.push(0.45, 0.35);
+  gridPts.push(sMax + 4 * step, sMax + 12 * step, sMax + 24 * step);
+  weightPts.push(0.8, 1.2, 1.6);
 
   const m = gridPts.length;
   const evalGrid = Float64Array.from(gridPts);
@@ -1095,15 +1187,24 @@ function buildFastProblem(
     evalGrid,
     evalTarget
   );
+  const penalties = computeAdaptivePenalties(sortedNodes);
 
-  let wSum = 0;
-  for (let j = 0; j < m; j++) wSum += weightPts[j];
+  const baseWeightPts = Float64Array.from(weightPts);
   const evalWeights = new Float64Array(m);
-  for (let j = 0; j < m; j++) evalWeights[j] = weightPts[j] / wSum;
+  normalizeEvalWeights(
+    baseWeightPts,
+    evalWeights,
+    outsideStartLeft,
+    outsideStartRight,
+    effLeftSlope,
+    effRightSlope
+  );
 
   const bandHalf = 5 * step;
+  // Keep candidate strikes cleanly inside the chart window (avoiding last-sliver edge hooks that dump risk off-screen)
+  const edgeMargin = Math.max(step, Math.min(4 * step, Math.floor((sMax - sMin) / (8 * step)) * step));
   const candidates = chain.quotes.filter(
-    (q) => q.strike >= sMin + step - 1e-6 && q.strike <= sMax - step + 1e-6
+    (q) => q.strike >= sMin + edgeMargin - 1e-6 && q.strike <= sMax - edgeMargin + 1e-6
   );
   const quotes = candidates.length > 0 ? candidates : chain.quotes;
 
@@ -1123,97 +1224,114 @@ function buildFastProblem(
 
   let groupIdx = 0;
   for (const q of quotes) {
-    const callOk = q.strike >= chain.forward - bandHalf - 1e-6;
-    const putOk = q.strike <= chain.forward + bandHalf + 1e-6;
+    const strike = normalizeStrike(q.strike);
+    const callOk = strike >= chain.forward - bandHalf - 1e-6;
+    const putOk = strike <= chain.forward + bandHalf + 1e-6;
 
     if (callOk) {
-      const g = groupIdx++;
-      callStrikes.push(q.strike);
+      const canBuy = isValidBuyQuote(q.call_bid, q.call_ask);
+      const canSell = isValidSellQuote(q.call_bid, q.call_ask);
+      if (canBuy || canSell) {
+        const g = groupIdx++;
+        callStrikes.push(strike);
 
-      const buyCost = lot * q.call_ask;
-      const buyPnl = new Float64Array(m);
-      for (let j = 0; j < m; j++) {
-        buyPnl[j] = lot * Math.max(evalGrid[j] - q.strike, 0) - buyCost;
-      }
-      const buyIdx = cols.length;
-      cols.push({
-        idx: buyIdx,
-        groupIdx: g,
-        instrument: "call",
-        side: "BUY",
-        strike: q.strike,
-        price: q.call_ask,
-        quoteSide: "ask",
-        costPerLot: buyCost,
-        netPnl: buyPnl,
-      });
-      callBuyByStrike.set(q.strike, buyIdx);
-      sameInstSideCols.get("call:BUY")!.push(buyIdx);
+        if (canBuy) {
+          const buyCost = lot * q.call_ask;
+          const buyPnl = new Float64Array(m);
+          for (let j = 0; j < m; j++) {
+            buyPnl[j] = lot * Math.max(evalGrid[j] - strike, 0) - buyCost;
+          }
+          const buyIdx = cols.length;
+          cols.push({
+            idx: buyIdx,
+            groupIdx: g,
+            instrument: "call",
+            side: "BUY",
+            strike,
+            price: q.call_ask,
+            quoteSide: "ask",
+            costPerLot: buyCost,
+            netPnl: buyPnl,
+          });
+          callBuyByStrike.set(strike, buyIdx);
+          sameInstSideCols.get("call:BUY")!.push(buyIdx);
+        }
 
-      const sellCost = -lot * q.call_bid;
-      const sellPnl = new Float64Array(m);
-      for (let j = 0; j < m; j++) {
-        sellPnl[j] = -lot * Math.max(evalGrid[j] - q.strike, 0) - sellCost;
+        if (canSell) {
+          const sellCost = -lot * q.call_bid;
+          const sellPnl = new Float64Array(m);
+          for (let j = 0; j < m; j++) {
+            sellPnl[j] = -lot * Math.max(evalGrid[j] - strike, 0) - sellCost;
+          }
+          const sellIdx = cols.length;
+          cols.push({
+            idx: sellIdx,
+            groupIdx: g,
+            instrument: "call",
+            side: "SELL",
+            strike,
+            price: q.call_bid,
+            quoteSide: "bid",
+            costPerLot: sellCost,
+            netPnl: sellPnl,
+          });
+          callSellByStrike.set(strike, sellIdx);
+          sameInstSideCols.get("call:SELL")!.push(sellIdx);
+        }
       }
-      const sellIdx = cols.length;
-      cols.push({
-        idx: sellIdx,
-        groupIdx: g,
-        instrument: "call",
-        side: "SELL",
-        strike: q.strike,
-        price: q.call_bid,
-        quoteSide: "bid",
-        costPerLot: sellCost,
-        netPnl: sellPnl,
-      });
-      callSellByStrike.set(q.strike, sellIdx);
-      sameInstSideCols.get("call:SELL")!.push(sellIdx);
     }
 
     if (putOk) {
-      const g = groupIdx++;
-      putStrikes.push(q.strike);
+      const canBuy = isValidBuyQuote(q.put_bid, q.put_ask);
+      const canSell = isValidSellQuote(q.put_bid, q.put_ask);
+      if (canBuy || canSell) {
+        const g = groupIdx++;
+        putStrikes.push(strike);
 
-      const buyCost = lot * q.put_ask;
-      const buyPnl = new Float64Array(m);
-      for (let j = 0; j < m; j++) {
-        buyPnl[j] = lot * Math.max(q.strike - evalGrid[j], 0) - buyCost;
-      }
-      const buyIdx = cols.length;
-      cols.push({
-        idx: buyIdx,
-        groupIdx: g,
-        instrument: "put",
-        side: "BUY",
-        strike: q.strike,
-        price: q.put_ask,
-        quoteSide: "ask",
-        costPerLot: buyCost,
-        netPnl: buyPnl,
-      });
-      putBuyByStrike.set(q.strike, buyIdx);
-      sameInstSideCols.get("put:BUY")!.push(buyIdx);
+        if (canBuy) {
+          const buyCost = lot * q.put_ask;
+          const buyPnl = new Float64Array(m);
+          for (let j = 0; j < m; j++) {
+            buyPnl[j] = lot * Math.max(strike - evalGrid[j], 0) - buyCost;
+          }
+          const buyIdx = cols.length;
+          cols.push({
+            idx: buyIdx,
+            groupIdx: g,
+            instrument: "put",
+            side: "BUY",
+            strike,
+            price: q.put_ask,
+            quoteSide: "ask",
+            costPerLot: buyCost,
+            netPnl: buyPnl,
+          });
+          putBuyByStrike.set(strike, buyIdx);
+          sameInstSideCols.get("put:BUY")!.push(buyIdx);
+        }
 
-      const sellCost = -lot * q.put_bid;
-      const sellPnl = new Float64Array(m);
-      for (let j = 0; j < m; j++) {
-        sellPnl[j] = -lot * Math.max(q.strike - evalGrid[j], 0) - sellCost;
+        if (canSell) {
+          const sellCost = -lot * q.put_bid;
+          const sellPnl = new Float64Array(m);
+          for (let j = 0; j < m; j++) {
+            sellPnl[j] = -lot * Math.max(strike - evalGrid[j], 0) - sellCost;
+          }
+          const sellIdx = cols.length;
+          cols.push({
+            idx: sellIdx,
+            groupIdx: g,
+            instrument: "put",
+            side: "SELL",
+            strike,
+            price: q.put_bid,
+            quoteSide: "bid",
+            costPerLot: sellCost,
+            netPnl: sellPnl,
+          });
+          putSellByStrike.set(strike, sellIdx);
+          sameInstSideCols.get("put:SELL")!.push(sellIdx);
+        }
       }
-      const sellIdx = cols.length;
-      cols.push({
-        idx: sellIdx,
-        groupIdx: g,
-        instrument: "put",
-        side: "SELL",
-        strike: q.strike,
-        price: q.put_bid,
-        quoteSide: "bid",
-        costPerLot: sellCost,
-        netPnl: sellPnl,
-      });
-      putSellByStrike.set(q.strike, sellIdx);
-      sameInstSideCols.get("put:SELL")!.push(sellIdx);
     }
   }
 
@@ -1229,9 +1347,15 @@ function buildFastProblem(
   );
 
   return {
+    strikeStep: step,
+    legPenalty: penalties.legPenalty,
+    lotPenalty: penalties.lotPenalty,
+    crowdStep1Penalty: penalties.crowdStep1Penalty,
+    crowdStep2Penalty: penalties.crowdStep2Penalty,
     evalGrid,
     evalTarget,
     evalWeights,
+    baseWeightPts,
     nodeGridIdx,
     outsideStartLeft,
     outsideStartRight,
@@ -1259,6 +1383,19 @@ function updateFastProblemTargets(prob: FastEvalProblem, sortedNodes: ControlNod
   );
   prob.effLeftSlope = effLeftSlope;
   prob.effRightSlope = effRightSlope;
+  normalizeEvalWeights(
+    prob.baseWeightPts,
+    prob.evalWeights,
+    prob.outsideStartLeft,
+    prob.outsideStartRight,
+    effLeftSlope,
+    effRightSlope
+  );
+  const penalties = computeAdaptivePenalties(sortedNodes);
+  prob.legPenalty = penalties.legPenalty;
+  prob.lotPenalty = penalties.lotPenalty;
+  prob.crowdStep1Penalty = penalties.crowdStep1Penalty;
+  prob.crowdStep2Penalty = penalties.crowdStep2Penalty;
 }
 
 function buildSlopeDecompositionSeed(
@@ -1349,31 +1486,100 @@ function buildSlopeDecompositionSeed(
 interface MutableBasket {
   counts: Int32Array;
   groupOwner: Int32Array;
+  activeList: Int32Array;
   curve: Float64Array;
   activeLegs: number;
   totalLots: number;
   score: number;
 }
 
-function scoreCurve(
-  curve: Float64Array,
-  target: Float64Array,
-  weights: Float64Array,
-  activeLegs: number,
-  totalLots: number
+// Scratch buffer for zero-allocation crowding evaluation (at most 10 active legs)
+const CROWD_BUF = new Int32Array(12);
+
+function crowdPenaltyFromBuffer(len: number, prob: FastEvalProblem): number {
+  if (len <= 1) return 0;
+  const cols = prob.cols;
+  const step1 = prob.strikeStep * 1.01;
+  const step2 = prob.strikeStep * 2.01;
+  const checkStep2 = len >= 4;
+  let pen = 0;
+  for (let i = 0; i < len; i++) {
+    const ci = cols[CROWD_BUF[i]];
+    for (let j = i + 1; j < len; j++) {
+      const cj = cols[CROWD_BUF[j]];
+      if (ci.instrument !== cj.instrument) continue;
+      const dist = Math.abs(ci.strike - cj.strike);
+      if (dist <= step1) {
+        pen += prob.crowdStep1Penalty;
+      } else if (checkStep2 && dist <= step2) {
+        pen += prob.crowdStep2Penalty;
+      }
+    }
+  }
+  return pen;
+}
+
+function basketCrowdPenalty(
+  b: MutableBasket,
+  prob: FastEvalProblem,
+  k0 = -1,
+  next0 = 0,
+  k1 = -1,
+  next1 = 0,
+  k2 = -1,
+  next2 = 0,
+  k3 = -1,
+  next3 = 0
 ): number {
+  let len = 0;
+  const al = b.activeList;
+  for (let i = 0; i < b.activeLegs; i++) {
+    const k = al[i];
+    if (k === k0) {
+      if (next0 > 0) CROWD_BUF[len++] = k;
+    } else if (k === k1) {
+      if (next1 > 0) CROWD_BUF[len++] = k;
+    } else if (k === k2) {
+      if (next2 > 0) CROWD_BUF[len++] = k;
+    } else if (k === k3) {
+      if (next3 > 0) CROWD_BUF[len++] = k;
+    } else {
+      CROWD_BUF[len++] = k;
+    }
+  }
+  if (k0 >= 0 && next0 > 0 && b.counts[k0] === 0) CROWD_BUF[len++] = k0;
+  if (k1 >= 0 && next1 > 0 && b.counts[k1] === 0) CROWD_BUF[len++] = k1;
+  if (k2 >= 0 && next2 > 0 && b.counts[k2] === 0) CROWD_BUF[len++] = k2;
+  if (k3 >= 0 && next3 > 0 && b.counts[k3] === 0) CROWD_BUF[len++] = k3;
+  return crowdPenaltyFromBuffer(len, prob);
+}
+
+function scoreBasket(b: MutableBasket, prob: FastEvalProblem): number {
   let err = 0;
+  const curve = b.curve;
+  const target = prob.evalTarget;
+  const weights = prob.evalWeights;
   for (let j = 0; j < curve.length; j++) {
     err += weights[j] * Math.abs(target[j] - curve[j]);
   }
-  return err + PARSIMONY_PER_LEG * activeLegs + PARSIMONY_PER_LOT * totalLots;
+  return (
+    err +
+    prob.legPenalty * b.activeLegs +
+    prob.lotPenalty * b.totalLots +
+    basketCrowdPenalty(b, prob)
+  );
 }
 
-function initBasketFromCounts(prob: FastEvalProblem, seedCounts: Int32Array | null): MutableBasket {
+function initBasketFromCounts(
+  prob: FastEvalProblem,
+  seedCounts: Int32Array | null,
+  maxLegs: number
+): MutableBasket {
   const p = prob.cols.length;
   const m = prob.evalGrid.length;
   const counts = new Int32Array(p);
   const groupOwner = new Int32Array(prob.numGroups).fill(-1);
+  const activeList = new Int32Array(Math.max(maxLegs + 4, 10));
   const curve = new Float64Array(m);
   let activeLegs = 0;
   let totalLots = 0;
@@ -1381,20 +1587,21 @@ function initBasketFromCounts(prob: FastEvalProblem, seedCounts: Int32Array | nu
   if (seedCounts) {
     for (let k = 0; k < p; k++) {
       const q = seedCounts[k];
-      if (q <= 0) continue;
+      if (q <= 0 || activeLegs >= maxLegs) continue;
       const col = prob.cols[k];
       if (groupOwner[col.groupIdx] !== -1) continue;
       counts[k] = q;
       groupOwner[col.groupIdx] = k;
-      activeLegs++;
+      activeList[activeLegs++] = k;
       totalLots += q;
       const pnl = col.netPnl;
       for (let j = 0; j < m; j++) curve[j] += q * pnl[j];
     }
   }
 
-  const score = scoreCurve(curve, prob.evalTarget, prob.evalWeights, activeLegs, totalLots);
-  return { counts, groupOwner, curve, activeLegs, totalLots, score };
+  const b: MutableBasket = { counts, groupOwner, activeList, curve, activeLegs, totalLots, score: 0 };
+  b.score = scoreBasket(b, prob);
+  return b;
 }
 
 function applyDelta(
@@ -1410,9 +1617,15 @@ function applyDelta(
   b.counts[colIdx] = next;
   b.totalLots += delta;
   if (prev === 0 && next > 0) {
-    b.activeLegs++;
+    b.activeList[b.activeLegs++] = colIdx;
     b.groupOwner[col.groupIdx] = colIdx;
   } else if (prev > 0 && next === 0) {
+    for (let i = 0; i < b.activeLegs; i++) {
+      if (b.activeList[i] === colIdx) {
+        b.activeList[i] = b.activeList[b.activeLegs - 1];
+        break;
+      }
+    }
     b.activeLegs--;
     b.groupOwner[col.groupIdx] = -1;
   }
@@ -1453,8 +1666,9 @@ function evalMove1(
   }
   return (
     err +
-    PARSIMONY_PER_LEG * (b.activeLegs + legDelta) +
-    PARSIMONY_PER_LOT * (b.totalLots + d0)
+    prob.legPenalty * (b.activeLegs + legDelta) +
+    prob.lotPenalty * (b.totalLots + d0) +
+    basketCrowdPenalty(b, prob, k0, next0)
   );
 }
 
@@ -1512,8 +1726,9 @@ function evalMove2(
   }
   return (
     err +
-    PARSIMONY_PER_LEG * (b.activeLegs + legDelta) +
-    PARSIMONY_PER_LOT * (b.totalLots + d0 + d1)
+    prob.legPenalty * (b.activeLegs + legDelta) +
+    prob.lotPenalty * (b.totalLots + d0 + d1) +
+    basketCrowdPenalty(b, prob, k0, next0, k1, next1)
   );
 }
 
@@ -1600,8 +1815,9 @@ function evalMove3(
   }
   return (
     err +
-    PARSIMONY_PER_LEG * (b.activeLegs + legDelta) +
-    PARSIMONY_PER_LOT * (b.totalLots + d0 + d1 + d2)
+    prob.legPenalty * (b.activeLegs + legDelta) +
+    prob.lotPenalty * (b.totalLots + d0 + d1 + d2) +
+    basketCrowdPenalty(b, prob, k0, next0, k1, next1, k2, next2)
   );
 }
 
@@ -1691,8 +1907,9 @@ function evalMove4(
   }
   return (
     err +
-    PARSIMONY_PER_LEG * (b.activeLegs + legDelta) +
-    PARSIMONY_PER_LOT * (b.totalLots + d0 + d1 + d2 + d3)
+    prob.legPenalty * (b.activeLegs + legDelta) +
+    prob.lotPenalty * (b.totalLots + d0 + d1 + d2 + d3) +
+    basketCrowdPenalty(b, prob, k0, next0, k1, next1, k2, next2, k3, next3)
   );
 }
 
@@ -1709,7 +1926,7 @@ function greedyExpand(
 
   for (let round = 0; round < maxLegs + 2; round++) {
     let bestScore = b.score - 1e-4;
-    let bestKind = 0; // 1=single, 2=two, 3=three, 4=four
+    let bestKind = 0;
     let bk0 = -1,
       bd0 = 0,
       bk1 = -1,
@@ -1831,29 +2048,26 @@ function coordinatePolish(
   qMax: number
 ): void {
   const p = prob.cols.length;
-  const activeBuf = new Int32Array(maxLegs + 2);
+  const activeBuf = new Int32Array(Math.max(maxLegs + 2, 8));
 
   for (let pass = 0; pass < 4; pass++) {
     let improved = false;
 
-    let nActive = 0;
-    for (let k = 0; k < p; k++) {
-      if (b.counts[k] > 0) activeBuf[nActive++] = k;
-    }
+    const nActive = b.activeLegs;
+    for (let i = 0; i < nActive; i++) activeBuf[i] = b.activeList[i];
 
-    // 1) Single active leg: drop, lot tweak, 50-pt strike slide, or 1-for-1 swap
+    // 1) Single active leg: drop, lot tweak, strike slide, or 1-for-1 swap
     for (let ai = 0; ai < nActive; ai++) {
       const k = activeBuf[ai];
       const curQ = b.counts[k];
       if (curQ <= 0) continue;
 
       let bestScore = b.score - 1e-4;
-      let bestType = 0; // 1 = single delta on k, 2 = replace k with nk at nq
+      let bestType = 0;
       let bestDelta = 0;
       let bestNk = -1;
       let bestNq = 0;
 
-      // Drop completely
       const dropScore = evalMove1(b, prob, k, -curQ, maxLegs, qMax);
       if (dropScore < bestScore) {
         bestScore = dropScore;
@@ -1861,7 +2075,6 @@ function coordinatePolish(
         bestDelta = -curQ;
       }
 
-      // Lot tweaks
       for (const d of [-2, -1, 1, 2]) {
         if (curQ + d <= 0 || curQ + d > qMax) continue;
         const sc = evalMove1(b, prob, k, d, maxLegs, qMax);
@@ -1872,7 +2085,6 @@ function coordinatePolish(
         }
       }
 
-      // Slide to every 50-pt strike of the same instrument & side
       const col = prob.cols[k];
       const peers = prob.sameInstSideCols.get(`${col.instrument}:${col.side}`) ?? [];
       for (let pi = 0; pi < peers.length; pi++) {
@@ -1905,7 +2117,6 @@ function coordinatePolish(
         }
       }
 
-      // Full 1-for-1 swap (Call <-> Put or Buy <-> Sell flip) on first 2 passes
       if (pass < 2) {
         for (let nk = 0; nk < p; nk++) {
           if (nk === k) continue;
@@ -1933,28 +2144,35 @@ function coordinatePolish(
       }
     }
 
-    // Refresh active legs
-    nActive = 0;
-    for (let k = 0; k < p; k++) {
-      if (b.counts[k] > 0) activeBuf[nActive++] = k;
-    }
+    // Refresh active legs snapshot
+    const nActive2 = b.activeLegs;
+    for (let i = 0; i < nActive2; i++) activeBuf[i] = b.activeList[i];
 
-    // 2) Pair atomic polish: co-scale lots or co-shift strikes
-    for (let i = 0; i < nActive; i++) {
+    // 2) Pair atomic polish: drop micro-pair, co-scale lots, or co-shift strikes
+    for (let i = 0; i < nActive2; i++) {
       const k1 = activeBuf[i];
       if (b.counts[k1] <= 0) continue;
-      for (let j = i + 1; j < nActive; j++) {
+      for (let j = i + 1; j < nActive2; j++) {
         const k2 = activeBuf[j];
         if (b.counts[k2] <= 0) continue;
         const q1 = b.counts[k1];
         const q2 = b.counts[k2];
 
         let bestScore = b.score - 1e-4;
-        let bestKind = 0; // 1 = pair lot scale, 2 = pair strike shift
+        let bestKind = 0; // 1 = pair delta, 2 = pair strike shift
         let bd1 = 0,
           bd2 = 0,
           bnk1 = -1,
           bnk2 = -1;
+
+        // Try dropping both legs together (cleanly collapses redundant micro-spreads!)
+        const dropBoth = evalMove2(b, prob, k1, -q1, k2, -q2, maxLegs, qMax);
+        if (dropBoth < bestScore) {
+          bestScore = dropBoth;
+          bestKind = 1;
+          bd1 = -q1;
+          bd2 = -q2;
+        }
 
         for (let pi = 0; pi < 4; pi++) {
           const d1 = pi === 0 || pi === 2 ? 1 : -1;
@@ -1970,15 +2188,12 @@ function coordinatePolish(
 
         const c1 = prob.cols[k1];
         const c2 = prob.cols[k2];
-        const lookupCol = (inst: "call" | "put", side: "BUY" | "SELL", strike: number) => {
+        const lookupCol = (inst: "call" | "put", side: "BUY" | "SELL", rawStrike: number) => {
+          const s = normalizeStrike(rawStrike);
           if (inst === "call") {
-            return side === "BUY"
-              ? prob.callBuyByStrike.get(strike)
-              : prob.callSellByStrike.get(strike);
+            return side === "BUY" ? prob.callBuyByStrike.get(s) : prob.callSellByStrike.get(s);
           }
-          return side === "BUY"
-            ? prob.putBuyByStrike.get(strike)
-            : prob.putSellByStrike.get(strike);
+          return side === "BUY" ? prob.putBuyByStrike.get(s) : prob.putSellByStrike.get(s);
         };
 
         const shiftPairs: Array<[number, number]> = [
@@ -2058,7 +2273,7 @@ function solveFastProblemWithSeeds(
   for (let i = 0; i < spotVals.length; i++) {
     maxAbsVal = Math.max(maxAbsVal, Math.abs(spotVals[i]));
   }
-  if (maxAbsVal < 1e-3 || maxLegs <= 0) {
+  if (maxAbsVal < 1e-3 || maxLegs <= 0 || prob.cols.length === 0) {
     return {
       counts: new Int32Array(prob.cols.length),
       legs: [],
@@ -2071,16 +2286,17 @@ function solveFastProblemWithSeeds(
 
   // Seed 1: Analytical slope-change decomposition
   const slopeSeed = buildSlopeDecompositionSeed(chain, sortedNodes, prob, maxLegs, qMax);
-  const bSlope = initBasketFromCounts(prob, slopeSeed);
+  const bSlope = initBasketFromCounts(prob, slopeSeed, maxLegs);
   greedyExpand(bSlope, prob, maxLegs, qMax);
   coordinatePolish(bSlope, prob, step, maxLegs, qMax);
 
   let best = bSlope;
 
-  // Seed 2: Zero start + multi-basis greedy (only skip if slope seed already has near-zero residual)
-  const residualThreshold = PARSIMONY_PER_LEG * best.activeLegs + PARSIMONY_PER_LOT * best.totalLots + 400;
+  // Seed 2: Zero start + multi-basis greedy (skip only when slope seed already has near-zero residual)
+  const residualThreshold =
+    prob.legPenalty * best.activeLegs + prob.lotPenalty * best.totalLots + 400;
   if (best.score > residualThreshold) {
-    const bZero = initBasketFromCounts(prob, null);
+    const bZero = initBasketFromCounts(prob, null, maxLegs);
     greedyExpand(bZero, prob, maxLegs, qMax);
     coordinatePolish(bZero, prob, step, maxLegs, qMax);
     if (bZero.score < best.score - 1e-4) {
@@ -2093,23 +2309,18 @@ function solveFastProblemWithSeeds(
     const warmCounts = new Int32Array(prob.cols.length);
     for (const leg of warmSeedLegs) {
       if (leg.instrument === "linear") continue;
+      const sk = normalizeStrike(leg.strike);
       let idx: number | undefined;
       if (leg.instrument === "call") {
-        idx =
-          leg.side === "BUY"
-            ? prob.callBuyByStrike.get(leg.strike)
-            : prob.callSellByStrike.get(leg.strike);
+        idx = leg.side === "BUY" ? prob.callBuyByStrike.get(sk) : prob.callSellByStrike.get(sk);
       } else {
-        idx =
-          leg.side === "BUY"
-            ? prob.putBuyByStrike.get(leg.strike)
-            : prob.putSellByStrike.get(leg.strike);
+        idx = leg.side === "BUY" ? prob.putBuyByStrike.get(sk) : prob.putSellByStrike.get(sk);
       }
       if (idx !== undefined) {
         warmCounts[idx] = Math.min(qMax, leg.lots);
       }
     }
-    const bWarm = initBasketFromCounts(prob, warmCounts);
+    const bWarm = initBasketFromCounts(prob, warmCounts, maxLegs);
     greedyExpand(bWarm, prob, maxLegs, qMax);
     coordinatePolish(bWarm, prob, step, maxLegs, qMax);
     if (bWarm.score < best.score - 1e-4) {
@@ -2123,15 +2334,25 @@ function solveFastProblemWithSeeds(
   const outIdxs = [
     prob.outsideStartLeft,
     prob.outsideStartLeft + 1,
+    prob.outsideStartLeft + 2,
+    prob.outsideStartRight,
+    prob.outsideStartRight + 1,
+    prob.outsideStartRight + 2,
+  ];
+  // Measure adverse off-screen cliff at the near/mid guard points (4*step & 12*step outside window)
+  const checkOutIdxs = [
+    prob.outsideStartLeft + 1,
+    prob.outsideStartLeft + 2,
     prob.outsideStartRight,
     prob.outsideStartRight + 1,
   ];
-  // Measure only adverse off-screen cliff (fitted much LOWER than target outside the window)
   let outsideMaxErr = 0;
-  for (const oi of outIdxs) {
+  for (const oi of checkOutIdxs) {
     const adverse = prob.evalTarget[oi] - best.curve[oi];
     if (adverse > outsideMaxErr) outsideMaxErr = adverse;
   }
+  // Keep outIdxs referenced cleanly
+  void outIdxs;
 
   return {
     counts: best.counts,
@@ -2165,7 +2386,21 @@ function buildAchievableFitResponse(
   statusMessage: string
 ): FitResponse {
   const step = chain.contract.strike_step;
-  const spotGrid = buildEvaluationGrid(snappedNodes, step);
+  const sMin = snappedNodes[0].strike;
+  const sMax = snappedNodes[snappedNodes.length - 1].strike;
+
+  // Always include every exact active leg strike AND exact break-even inside [sMin, sMax]
+  // so fit.spot_grid / fit.fitted_values preserve razor-sharp piecewise-linear kinks.
+  const prelim = analyzeLegs(legs, chain.contract, [sMin, sMax], 0);
+  const extraStrikes: number[] = [];
+  for (const leg of legs) {
+    if (leg.instrument !== "linear") extraStrikes.push(normalizeStrike(leg.strike));
+  }
+  for (const be of prelim.analysis.break_evens) {
+    extraStrikes.push(be);
+  }
+
+  const spotGrid = buildEvaluationGrid(snappedNodes, step, extraStrikes);
   const targetValues = interpolateNodes(targetNodes, spotGrid);
   const req: FitRequest = {
     spot_grid: spotGrid,
@@ -2199,8 +2434,9 @@ function makeNodesCacheKey(
   sortedNodes: ControlNode[],
   maxLegs: number
 ): string {
-  const parts = sortedNodes.map((n) => `${n.strike}:${Math.round(n.value)}`);
-  return `${chain.as_of_date}|${chain.spot}|${chain.contract.lot_size}|${maxLegs}|${parts.join(",")}`;
+  const parts = sortedNodes.map((n) => `${normalizeStrike(n.strike)}:${Math.round(n.value)}`);
+  const versionTag = chain.updated_at ?? chain.as_of_date;
+  return `${versionTag}|${chain.expiry_date}|${chain.is_synthetic ? 1 : 0}|${chain.spot}|${chain.contract.lot_size}|${maxLegs}|${parts.join(",")}`;
 }
 
 function snapNodesToOrder(
@@ -2337,8 +2573,12 @@ function evaluateNodeMoveCandidate(
   const actualDelta = solved.nodePnls[focusIdx] - startVal;
 
   const gapTol = Math.max(2200, 0.14 * range);
-  const maeTol = Math.max(3000, 0.16 * range);
-  const otherMaxTol = Math.max(4800, 0.2 * baseRange + 0.1 * Math.abs(dragDelta));
+  const maeTol = dragDelta < 0 ? Math.max(3500, 0.2 * range) : Math.max(3000, 0.16 * range);
+  const otherMaeTol = dragDelta < 0 ? Math.max(3200, 0.2 * range) : Math.max(2600, 0.15 * range);
+  const otherMaxTol =
+    dragDelta < 0
+      ? Math.max(6500, 0.28 * baseRange + 0.18 * Math.abs(dragDelta))
+      : Math.max(4800, 0.22 * baseRange + 0.12 * Math.abs(dragDelta));
   const outsideTol = Math.max(36000, 0.9 * Math.max(range, 15000));
 
   const failedDirection =
@@ -2358,7 +2598,7 @@ function evaluateNodeMoveCandidate(
 
   // Reject if matching the dragged node craters other anchored nodes or dumps hidden off-screen tail risk
   const severeOtherDistortion =
-    (allNodeMae > maeTol && otherNodeMae > Math.max(2600, 0.15 * range)) ||
+    (allNodeMae > maeTol && otherNodeMae > otherMaeTol) ||
     otherMaxErr > otherMaxTol ||
     solved.outsideMaxErr > outsideTol;
 
@@ -2427,8 +2667,12 @@ export function projectAchievableNodeMove(
   // Clamp strike strictly between neighbor nodes by strike_step; keep boundaries & spot anchor fixed
   const step = chain.contract.strike_step;
   const node = currentSorted[focusIdx];
-  const minListed = chain.quotes[0].strike;
-  const maxListed = chain.quotes[chain.quotes.length - 1].strike;
+  const minListed =
+    chain.quotes.length > 0 ? chain.quotes[0].strike : currentSorted[0].strike;
+  const maxListed =
+    chain.quotes.length > 0
+      ? chain.quotes[chain.quotes.length - 1].strike
+      : currentSorted[currentSorted.length - 1].strike;
   let clampedStrike = node.strike;
   if (focusIdx > 0 && focusIdx < currentSorted.length - 1 && !node.isSpotAnchor) {
     const minS = Math.max(minListed, currentSorted[focusIdx - 1].strike + step);
@@ -2482,7 +2726,6 @@ export function projectAchievableNodeMove(
   }
 
   // Blocked: binary-search 4 fast steps along the drag segment from current -> attempted
-  // reusing the already-built `prob` column table!
   const startVal = node.value;
   let lo = 0;
   let hi = 1;
@@ -2623,10 +2866,11 @@ function evaluateCurveShiftCandidate(
 
   const maeTol = Math.max(2000, 0.14 * Math.max(range, Math.abs(deltaValue)));
   const maxErrTol = Math.max(3200, 0.22 * Math.max(range, Math.abs(deltaValue)));
+  const outsideTol = Math.max(20000, 0.5 * Math.max(range, 15000));
   const failedShift =
     Math.abs(deltaValue) > 1500 && avgShift * Math.sign(deltaValue) < 0.35 * Math.abs(deltaValue);
 
-  if (mae > maeTol || maxErr > maxErrTol || failedShift) {
+  if (mae > maeTol || maxErr > maxErrTol || failedShift || solved.outsideMaxErr > outsideTol) {
     const reason =
       deltaValue > 0
         ? "Can't lift the whole payoff curve without adding risk."
@@ -2683,7 +2927,6 @@ export function projectAchievableCurveShift(
     };
   }
 
-  // Build FastEvalProblem ONCE for baseSorted strikes and reuse across all search steps!
   const prob = buildFastProblem(chain, baseSorted, -1);
 
   const fullEval = evaluateCurveShiftCandidate(
